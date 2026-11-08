@@ -378,13 +378,28 @@
     return localStorage.getItem('duoai_app_only') === 'true';
   };
 
+  DesktopShell.getAiEngineMode = function() {
+    return localStorage.getItem('duoai_engine_mode') || 'hybrid';
+  };
+
+  DesktopShell.toggleAiEngine = function() {
+    const current = this.getAiEngineMode();
+    const next = current === 'hybrid' ? 'model_only' : 'hybrid';
+    localStorage.setItem('duoai_engine_mode', next);
+    this.syncAiModeUI();
+    const modeName = next === 'hybrid' ? 'RAG + Model' : 'Model Only (No RAG)';
+    if (window.UI && window.UI.showToast) {
+      UI.showToast(`Mesin AI: ${modeName}`);
+    }
+  };
+
   DesktopShell.toggleAiMode = function() {
     const next = !this.isAppOnlyMode();
     localStorage.setItem('duoai_app_only', next ? 'true' : 'false');
     this.syncAiModeUI();
     const modeName = next ? 'Khusus DuoWallet' : 'Full Knowledge Base';
     if (window.UI && window.UI.showToast) {
-      UI.showToast(`Mode AI diubah: ${modeName}`);
+      UI.showToast(`Cakupan Dokumen: ${modeName}`);
     }
   };
 
@@ -402,6 +417,21 @@
     const dotMob = document.getElementById('duoai-mobile-mode-dot');
     if (textMob) textMob.textContent = label;
     if (dotMob) dotMob.style.background = color;
+
+    // Sinkronisasi status Toggle Mesin AI (RAG vs Model Only)
+    const engineMode = this.getAiEngineMode();
+    const engineLabel = engineMode === 'hybrid' ? 'RAG Aktif' : 'Model Only';
+    const engineColor = engineMode === 'hybrid' ? '#0ea5e9' : '#f59e0b';
+
+    const engTextDesk = document.getElementById('duoai-engine-text');
+    const engDotDesk = document.getElementById('duoai-engine-dot');
+    if (engTextDesk) engTextDesk.textContent = engineLabel;
+    if (engDotDesk) engDotDesk.style.background = engineColor;
+
+    const engTextMob = document.getElementById('duoai-mobile-engine-text');
+    const engDotMob = document.getElementById('duoai-mobile-engine-dot');
+    if (engTextMob) engTextMob.textContent = engineLabel;
+    if (engDotMob) engDotMob.style.background = engineColor;
   };
 
   DesktopShell.syncAiPanel = function() {

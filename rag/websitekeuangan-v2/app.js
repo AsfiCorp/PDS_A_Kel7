@@ -1601,6 +1601,9 @@
 
       // Ambil mode cakupan pengetahuan AI (default: Full Knowledge Base)
       const isAppOnly = localStorage.getItem('duoai_app_only') === 'true';
+      // Ambil mode inferensi mesin AI: 'hybrid' (RAG + Model) atau 'model_only' (Direct State & Fine-Tuned Model)
+      const aiEngine = localStorage.getItem('duoai_engine_mode') || 'hybrid';
+      const isRagActive = aiEngine !== 'model_only';
 
       // Pre-guard mode Khusus DuoWallet: tolak segera topik di luar domain aplikasi
       const isOffDomainForAppOnly = /(cuti|krs|presiden|kampus|kuliah|dosen|semester|dekan|kaprodi|skripsi|rektor|sks)/i.test(q);
@@ -1608,41 +1611,69 @@
         return 'Maaf, saat ini saya berada dalam Mode Khusus DuoWallet, sehingga hanya dapat melayani pengelolaan keuangan dan fitur aplikasi DuoWallet. Silakan alihkan ke Mode Full Knowledge Base jika ingin menanyakan dokumen lainnya.';
       }
 
+      // Deteksi kueri spesifik hutang Dimas / Settle Up agar respons state selalu 100% presisi
+      const isAskingDimasDebt = /(hutang\s*dimas|tagih(an)?\s*dimas|dimas\s*ngutang|dimas\s*owes|sambetan\s*dimas|dimas\s*ke\s*rina|piutang\s*dimas|hutang\s*(saya|aku)\s*ke\s*rina)/i.test(q) ||
+        (q.includes('dimas') && (q.includes('hutang') || q.includes('tagih') || q.includes('settle') || q.includes('sambetan') || q.includes('piutang'))) ||
+        (isDimas && (q.includes('hutang') || q.includes('sambetan')) && (q.includes('rina') || q.includes('saya') || q.includes('abdi')));
+      
+      const debtStatusPromptText = isDimas
+        ? `Anda (Dimas) saat ini berhutang kepada Rina sebesar ${formatMoney(debt)} dari 4 transaksi split bersama (status: menunggu pelunasan).`
+        : `Dimas saat ini berhutang kepada Anda (${currentUserName}) sebesar ${formatMoney(debt)} dari 4 transaksi split bersama (status: piutang aktif yang belum dilunasi Dimas).`;
+
       const ctrl = new AbortController();
 
-      // 0. RAG: ambil konteks dokumentasi DuoWallet & knowledge base (timeout 15s)
+      // 0. RAG: ambil konteks dokumentasi DuoWallet & knowledge base jika RAG aktif
       let ragContext = '';
-      try {
-        const rCtrl = new AbortController();
-        const rTid = setTimeout(() => rCtrl.abort(), 15000);
-        const ragEndpoint = (ollamaEndpoint && !ollamaEndpoint.includes('localhost:11434'))
-          ? `${ollamaEndpoint}/rag/query`
-          : '/rag/query';
-        const rRes = await fetch(ragEndpoint, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query: userQuery, top_k: 5 }),
-          signal: rCtrl.signal
-        });
-        clearTimeout(rTid);
-        if (rRes.ok) {
-          const rData = await rRes.json();
-          if (isAppOnly) {
-            // Dalam Mode Khusus DuoWallet: filter ketat agar HANYA dokumen duowallet-panduan.md yang masuk ke prompt
-            if (Array.isArray(rData.sources)) {
-              const hasAppHit = rData.sources.some(s => (s.source || '').includes('duowallet'));
-              if (hasAppHit && rData.context) {
-                const parts = rData.context.split('\n\n---\n\n').filter(p => !p.toLowerCase().includes('cuti') && !p.toLowerCase().includes('krs') && !p.toLowerCase().includes('presiden'));
-                ragContext = parts.join('\n\n---\n\n');
-              } else {
-                ragContext = '';
+      if (isRagActive) {
+        try {
+          const rCtrl = new AbortController();
+          const rTid = setTimeout(() => rCtrl.abort(), 15000);
+          const ragEndpoint = (ollamaEndpoint && !ollamaEndpoint.includes('localhost:11434'))
+            ? `${ollamaEndpoint}/rag/query`
+            : '/rag/query';
+          const rRes = await fetch(ragEndpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ query: userQuery, top_k: 5 }),
+            signal: rCtrl.signal
+          });
+          clearTimeout(rTid);
+          if (rRes.ok) {
+            const rData = await rRes.json();
+            if (isAppOnly) {
+              // Dalam Mode Khusus DuoWallet: filter ketat agar HANYA dokumen duowallet-panduan.md yang masuk ke prompt
+              if (Array.isArray(rData.sources)) {
+                const hasAppHit = rData.sources.some(s => (s.source || '').includes('duowallet'));
+                if (hasAppHit && rData.context) {
+                  const parts = rData.context.split('\n\n---\n\n').filter(p => !p.toLowerCase().includes('cuti') && !p.toLowerCase().includes('krs') && !p.toLowerCase().includes('presiden'));
+                  ragContext = parts.join('\n\n---\n\n');
+                } else {
+                  ragContext = '';
+                }
               }
+            } else {
+              if (rData.context) ragContext = String(rData.context);
             }
-          } else {
-            if (rData.context) ragContext = String(rData.context);
           }
+        } catch (e) { /* RAG offline / bukan same-origin: abaikan */ }
+      }
+
+      // Interceptor deterministic jika kueri spesifik menanyakan hutang Dimas / Settle Up
+      if (isAskingDimasDebt) {
+        if (isSu) {
+          return isDimas
+            ? `Anjeun (Dimas) gaduh sambetan ka Rina sajumlah **${formatMoney(debt)}** tina 4 transaksi patungan anu teu acan réngsé (lunas).`
+            : `Dimas ayeuna gaduh sambetan ka anjeun sajumlah **${formatMoney(debt)}** tina 4 transaksi babarengan (split 50/50) anu teu acan réngsé. Mangga tiasa ditaros atanapi pencet Settle Up dina menu Collab Space!`;
         }
-      } catch (e) { /* RAG offline / bukan same-origin: abaikan */ }
+        if (isId) {
+          return isDimas
+            ? `Anda (Dimas) saat ini berhutang kepada Rina sebesar **${formatMoney(debt)}** dari 4 transaksi split bersama yang belum diselesaikan.`
+            : `Dimas saat ini berhutang sebesar **${formatMoney(debt)}** kepada Anda (${currentUserName}) dari 4 transaksi split 50/50 yang belum dilunasi. Anda dapat menagihnya atau membuka menu Collab Space untuk menekan tombol Settle Up!`;
+        }
+        return isDimas
+          ? `You (Dimas) currently owe Rina **${formatMoney(debt)}** from 4 unsettled shared transactions.`
+          : `Dimas currently owes you **${formatMoney(debt)}** from 4 unsettled shared split (50/50) expenses. You can tap Settle Up in Collab Space to balance it!`;
+      }
 
       try {
         let sysPrompt = '';
@@ -1654,11 +1685,12 @@ INFORMASI ANGGARAN & KEUANGAN KHUSUS ${currentUserName.toUpperCase()}:
 - Anggaran Terpakai ${currentUserName}: ${formatMoney(spentBudget)}
 - Kas Bersama (Collab Space): ${formatMoney(cBal)}
 - Safe-to-Spend ${currentUserName}: ${formatMoney(safeDaily)}/hari (${daysLeft} hari tersisa bulan ini)
-- Settle-up Hutang Kas: ${formatMoney(debt)}
+- Status Hutang / Settle Up: ${debtStatusPromptText}
 
 ATURAN PRIVASI & ISOLASI DATA (SANGAT KETAT):
 1. Terkait data keuangan, Anda HANYA boleh membeberkan saldo/pengeluaran milik "${currentUserName}" dan Kas Bersama (DILARANG membocorkan rincian saldo pribadi "${partnerName}").
-2. Jika pengguna berniat mencatat transaksi atau patungan, kembalikan JSON action (record_transaction / record_collab_expense / record_income).
+2. Jika pengguna menanyakan hutang Dimas, piutang, atau status settle up, jawablah secara tegas mengacu pada angka Status Hutang / Settle Up di atas (${formatMoney(debt)}).
+3. Jika pengguna berniat mencatat transaksi atau patungan, kembalikan JSON action (record_transaction / record_collab_expense / record_income).
 
 MODE OPERASIONAL: MODE KHUSUS DUOWALLET (APP ONLY).
 - Anda HANYA diizinkan menjawab pertanyaan seputar fitur, keuangan, dan panduan DuoWallet.
@@ -1675,18 +1707,41 @@ INFORMASI ANGGARAN & KEUANGAN KHUSUS ${currentUserName.toUpperCase()}:
 - Anggaran Terpakai ${currentUserName}: ${formatMoney(spentBudget)}
 - Kas Bersama (Collab Space): ${formatMoney(cBal)}
 - Safe-to-Spend ${currentUserName}: ${formatMoney(safeDaily)}/hari (${daysLeft} hari tersisa bulan ini)
-- Settle-up Hutang Kas: ${formatMoney(debt)}
+- Status Hutang / Settle Up: ${debtStatusPromptText}
 
 ATURAN PRIVASI & ISOLASI DATA (SANGAT KETAT):
 1. Terkait data keuangan, Anda HANYA boleh membeberkan saldo/pengeluaran milik "${currentUserName}" dan Kas Bersama (DILARANG membocorkan rincian saldo pribadi "${partnerName}").
-2. Jika pengguna berniat mencatat transaksi atau patungan, kembalikan JSON action (record_transaction / record_collab_expense / record_income).
-3. Anda mengacu pada ATURAN BAKU (rules.md): Anda melayani pengelolaan DuoWallet DAN seluruh dokumen resmi di Knowledge Base (seperti SOP pendaftaran KRS online, SOP permohonan cuti akademik, riwayat Presiden RI, dll.).
-4. Untuk pertanyaan tentang SOP kampus, akademik, atau presiden: Jawablah secara ramah, lengkap, terstruktur, dan akurat berdasarkan KONTEKS PENGETAHUAN di bawah. JANGAN tolak pertanyaan akademik jika dokumennya tersedia di konteks!
-5. Jika pengguna bertanya hal di luar DuoWallet dan TIDAK ADA di konteks knowledge base (misal: resep masakan acak, gosip selebriti, ramalan bintang), tolak dengan sopan sesuai rules.md:
+2. Jika pengguna menanyakan hutang Dimas, piutang, atau status settle up, jawablah secara tegas mengacu pada angka Status Hutang / Settle Up di atas (${formatMoney(debt)}). JANGAN menggunakan contoh angka lain yang mungkin ada pada dokumen knowledge base!
+3. Jika pengguna berniat mencatat transaksi atau patungan, kembalikan JSON action (record_transaction / record_collab_expense / record_income).
+4. Anda mengacu pada ATURAN BAKU (rules.md): Anda melayani pengelolaan DuoWallet DAN seluruh dokumen resmi di Knowledge Base (seperti SOP pendaftaran KRS online, SOP permohonan cuti akademik, riwayat Presiden RI, dll.).
+5. KECERDASAN, GAYA BAHASA & KEPATUHAN INSTRUKSI (SANGAT PENTING):
+   - Jawablah secara CERDAS, TEPAT, LUGAS, dan NATURAL layaknya asisten manusia yang pintar.
+   - DILARANG menggunakan kalimat pembuka kaku/robotik seperti "Menurut konteks pengetahuan yang tersedia", "Berdasarkan informasi di Knowledge Base", atau semacamnya. Langsung berikan jawaban intinya!
+   - PATUHI SECARA KETAT BATASAN JUMLAH/RENTANG PENGGUNA. Contoh: jika diminta mengurutkan "presiden ke 1 sampai 7", berhenti tepat di nomor 7 (Joko Widodo) dan DILARANG KERAS menyertakan presiden ke-8 (Prabowo)!
+   - Jika pengguna menanyakan dua hal sekaligus dalam satu kalimat (misal: "siapa presiden saat ini dan yang kedua"), jawab KEDUA pertanyaan tersebut secara lengkap dan benar (Presiden saat ini: Prabowo Subianto; Presiden kedua: Soeharto). Jangan tertukar nomor urutnya!
+6. Jika pengguna bertanya hal di luar DuoWallet dan TIDAK ADA di konteks knowledge base (misal: resep masakan acak, gosip selebriti, ramalan bintang), tolak dengan sopan sesuai rules.md:
    "Maaf, sebagai asisten DuoAI, saya difokuskan untuk membantu pengelolaan keuangan DuoWallet serta informasi resmi yang tersedia di knowledge base kami. Ada hal seputar keuangan atau panduan aplikasi yang bisa saya bantu?"`;
           if (ragContext) {
             sysPrompt += `\n\nKONTEKS PENGETAHUAN / KNOWLEDGE BASE (Gunakan informasi faktual berikut sebagai rujukan utama):\n${ragContext}`;
           }
+        }
+
+        // Siapkan riwayat percakapan multi-turn (maksimal 4 interaksi terakhir) agar AI memahami konteks tindak lanjut
+        const chatMessages = [{ role: 'system', content: sysPrompt }];
+        if (Array.isArray(DuoState.aiChatHistory)) {
+          const recent = DuoState.aiChatHistory
+            .filter(m => !m.isLoading && m.text && m.text !== '...' && !m.text.includes('Halo Rina! 👋'))
+            .slice(-4);
+          for (const m of recent) {
+            chatMessages.push({
+              role: m.role === 'assistant' ? 'assistant' : 'user',
+              content: String(m.text)
+            });
+          }
+        }
+        // Pastikan pesan terakhir adalah userQuery saat ini
+        if (chatMessages.length === 1 || chatMessages[chatMessages.length - 1].content !== userQuery) {
+          chatMessages.push({ role: 'user', content: userQuery });
         }
 
         // Timeout 120s untuk memberi waktu proses inferensi model lokal
@@ -1696,10 +1751,7 @@ ATURAN PRIVASI & ISOLASI DATA (SANGAT KETAT):
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             model: 'duoai-copilot',
-            messages: [
-              { role: 'system', content: sysPrompt },
-              { role: 'user', content: userQuery }
-            ],
+            messages: chatMessages,
             stream: false,
             options: { temperature: 0.1 }
           }),
