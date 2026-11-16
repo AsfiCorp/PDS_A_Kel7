@@ -1,0 +1,42 @@
+# CODE_MANIFEST — daftar file yang ditampilkan UTUH (verbatim) di doc/modul-uts.md
+#
+# Format: path | bahasa-fence | label di modul | opsi
+#   hl=A-B  = baris A..B disorot (fokus bedah) saat dicetak ke PDF
+#
+# Aturan:
+#   - path  : relatif terhadap root repo (rag/)
+#   - bahasa: dipakai untuk fence markdown, mis. python / javascript / yaml
+#   - Tabel ini yang dibaca doc/tools/build_listings.py & doc/tools/build_pdf.py.
+#     Kode TIDAK PERNAH diketik tangan: selalu disalin dari file asli.
+
+# ---------- BAGIAN 3: file inti (dibedah baris-demi-baris) ----------
+rag_engine.py                              | python     | 3.1  | hl=31-42
+app/embeddings.py                          | python     | 3.2  | hl=8-33
+app/vector_store.py                        | python     | 3.3  | hl=71-103
+app/ingest.py                              | python     | 3.4  | hl=25-55
+docker-compose.yml                         | yaml       | 3.5a | hl=10-101
+docker/nginx.conf                          | nginx      | 3.5b | hl=2-5
+websitekeuangan-v2/app.js                  | javascript | 3.6  | hl=1579-1971
+websitekeuangan-v2/desktop.js              | javascript | 3.7  | hl=367-438
+websitekeuangan-v2/index.html              | html       | 3.8  | hl=109-127
+app/__init__.py                            | python     | 3.10 |
+
+# ---------- LAMPIRAN A: file pendukung yang dirujuk Bagian 3.9 ----------
+websitekeuangan-v2/state.js                | javascript | A.1  | hl=1-40
+generate_dataset.py                        | python     | A.2  |
+test_modules_13_16.py                      | python     | A.3  |
+test_inference_prompt.py                   | python     | A.4  |
+tests/test_mode_guard.js                   | javascript | A.5  |
+doc/Modelfile                              | dockerfile | A.6  | hl=1-8
+docker/Dockerfile.rag                      | dockerfile | A.7  |
+docker/init-ollama.sh                      | bash       | A.8  |
+knowledge-base/duowallet-panduan.md        | markdown   | A.9a |
+knowledge-base/presiden-indonesia.md        | markdown   | A.9b |
+knowledge-base/rules.md                    | markdown   | A.9c |
+knowledge-base/sop-pendaftaran-krs.md      | markdown   | A.9d |
+knowledge-base/sop-cuti-akademik.md        | markdown   | A.9e |
+duoai_training_dataset.jsonl               | json       | A.10 |
+
+# ---------- LAMPIRAN B: layar yang dirujuk Matriks Role (Bagian 6.1) ----------
+websitekeuangan-v2/screens_personal.js     | javascript | B.1  |
+websitekeuangan-v2/screens_collab.js       | javascript | B.2  |
