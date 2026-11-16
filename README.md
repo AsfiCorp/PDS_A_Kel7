@@ -18,7 +18,7 @@ PDS_A_Kel7/
     │   ├── ingest.py                   # Data ingestion pipeline ke OpenSearch
     │   └── vector_store.py             # Client k-NN & index management OpenSearch
     ├── doc/                            # Dokumentasi, checklist tugas, & panduan sidang
-    │   ├── PANDUAN_PRESENTASI_DAN_BEDAH_KODE_LENGKAP.md  # Materi ujian & bedah baris kode
+    │   ├── modul-uts.md  # Modul ujian: bedah baris kode + hafalan per role
     │   ├── CHECKLIST_PERTEMUAN6.md     # Verifikasi modul 10-12
     │   ├── CHECKLIST_PERTEMUAN7.md     # Verifikasi modul 13-16
     │   └── PANDUAN_PENGGUNA.md         # Panduan operasional DuoWallet
@@ -71,4 +71,4 @@ Buka browser ke `http://localhost:8080`, buka widget **DuoAI Copilot**, dan ajuk
 
 ## 📖 Panduan Sidang & Pertahanan Modifikasi Dosen
 Seluruh penjelasan baris demi baris, arsitektur inferensi GPU, dan simulasi tantangan modifikasi dosen tersedia lengkap di:
-👉 **[`rag/doc/PANDUAN_PRESENTASI_DAN_BEDAH_KODE_LENGKAP.md`](rag/doc/PANDUAN_PRESENTASI_DAN_BEDAH_KODE_LENGKAP.md)**
+👉 **[`rag/doc/modul-uts.md`](rag/doc/modul-uts.md)**
