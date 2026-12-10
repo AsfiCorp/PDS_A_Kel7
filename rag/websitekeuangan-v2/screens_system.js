@@ -391,10 +391,11 @@ Screens.renderS40 = function() {
             <span>${window.t ? window.t('biometricLock') : 'Biometric App Lock'}</span>
             <strong class="text-teal">Enabled</strong>
           </div>
+          ${(window.SiteConfig ? SiteConfig.isEnabled('exportReport') : true) ? `
           <div class="meta-row" onclick="Router.navigate('S42')">
             <span>${window.t ? window.t('exportReport') : 'Export Financial Report'}</span>
             <span class="material-symbols-rounded icon-chevron">chevron_right</span>
-          </div>
+          </div>` : ''}
           ${(user.role && ['super_admin', 'admin_finance', 'admin_ai'].includes(user.role)) ? `
             <div class="meta-row" onclick="Router.navigate('S46')" style="background:#FEF2F2;border-radius:6px;cursor:pointer;">
               <span style="color:#B91C1C;font-weight:700;">🛡️ Admin Control Center</span>
@@ -406,6 +407,28 @@ Screens.renderS40 = function() {
             <strong class=\"text-indigo\" id=\"ai-endpoint-badge\">${localStorage.getItem('duoai_endpoint') ? 'Custom URL' : 'Localhost / Auto'}</strong>
           </div>
 
+        </div>
+
+        <div class="card mt-3 p-4">
+          <h4 class="m-0">🔒 Ganti Kata Sandi</h4>
+          <p class="text-xs text-secondary mt-1 mb-3">Gunakan kata sandi lama Anda untuk konfirmasi.</p>
+          <form onsubmit="event.preventDefault(); UI.changeOwnPassword();" style="display:grid;gap:10px;">
+            <label class="form-group">
+              <span>Kata Sandi Lama</span>
+              <input type="password" id="password-old" autocomplete="current-password" />
+            </label>
+            <label class="form-group">
+              <span>Kata Sandi Baru (min. 6 karakter)</span>
+              <input type="password" id="password-new" autocomplete="new-password" />
+            </label>
+            <label class="form-group">
+              <span>Konfirmasi Kata Sandi Baru</span>
+              <input type="password" id="password-confirm" autocomplete="new-password" />
+            </label>
+            <button type="submit" class="btn btn-primary">
+              <span class="material-symbols-rounded">lock_reset</span> Simpan Kata Sandi
+            </button>
+          </form>
         </div>
 
         <div class="mt-6 flex-column gap-2">

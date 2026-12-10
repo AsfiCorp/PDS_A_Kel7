@@ -643,6 +643,100 @@ const Security = {
 };
 window.Security = Security;
 
+// ============================================================================
+// SiteConfig — single source of truth untuk branding & fitur (global, lintas user)
+// ============================================================================
+const SITE_CONFIG_KEY = 'duowallet_site_config';
+
+const SITE_CONFIG_DEFAULT = {
+  appName: 'DuoWallet',
+  tagline: 'Your money. Together when you choose.',
+  announcement: '',
+  primaryColor: '#6366F1',
+  accentColor: '#10B981',
+  darkMode: false,
+  featuresEnabled: {
+    aiCopilot: true,
+    collabSpace: true,
+    safeToSpend: true,
+    quickChips: true,
+    exportReport: true
+  }
+};
+
+const SITE_THEME_PRESETS = {
+  indigo: { label: 'Indigo', primaryColor: '#6366F1', accentColor: '#10B981' },
+  emerald: { label: 'Emerald', primaryColor: '#059669', accentColor: '#0EA5E9' },
+  midnight: { label: 'Midnight', primaryColor: '#1E3A8A', accentColor: '#F59E0B' },
+  rose: { label: 'Rose', primaryColor: '#DB2777', accentColor: '#8B5CF6' }
+};
+
+window.SiteConfig = {
+  KEY: SITE_CONFIG_KEY,
+  DEFAULTS: SITE_CONFIG_DEFAULT,
+  PRESETS: SITE_THEME_PRESETS,
+
+  /** Gabungkan config tersimpan dengan default (pure, testable). */
+  merge(base, patch) {
+    const safeBase = base && typeof base === 'object' ? base : {};
+    const safePatch = patch && typeof patch === 'object' ? patch : {};
+    return {
+      ...SITE_CONFIG_DEFAULT,
+      ...safeBase,
+      ...safePatch,
+      featuresEnabled: {
+        ...SITE_CONFIG_DEFAULT.featuresEnabled,
+        ...(safeBase.featuresEnabled || {}),
+        ...(safePatch.featuresEnabled || {})
+      }
+    };
+  },
+
+  get() {
+    try {
+      const raw = localStorage.getItem(SITE_CONFIG_KEY);
+      if (raw) return this.merge(SITE_CONFIG_DEFAULT, JSON.parse(raw));
+    } catch (e) {}
+    return this.merge(SITE_CONFIG_DEFAULT, {});
+  },
+
+  save(patch) {
+    const next = this.merge(this.get(), patch);
+    try {
+      localStorage.setItem(SITE_CONFIG_KEY, JSON.stringify(next));
+    } catch (e) {}
+    if (window.DuoState && window.DuoState.data) {
+      window.DuoState.data.siteConfig = next;
+    }
+    return next;
+  },
+
+  reset() {
+    try {
+      localStorage.removeItem(SITE_CONFIG_KEY);
+    } catch (e) {}
+    const def = this.merge(SITE_CONFIG_DEFAULT, {});
+    if (window.DuoState && window.DuoState.data) {
+      window.DuoState.data.siteConfig = def;
+    }
+    return def;
+  },
+
+  isEnabled(featureKey) {
+    const cfg = this.get();
+    return cfg.featuresEnabled[featureKey] !== false;
+  },
+
+  /** Nilai warna efektif untuk CSS variables (pure). */
+  resolveVars(cfg) {
+    const c = this.merge(SITE_CONFIG_DEFAULT, cfg || {});
+    return {
+      primary: c.primaryColor || SITE_CONFIG_DEFAULT.primaryColor,
+      accent: c.accentColor || SITE_CONFIG_DEFAULT.accentColor
+    };
+  }
+};
+
 // Multi-User Registry & RBAC System
 const DEFAULT_USERS = [
   {
@@ -718,6 +812,154 @@ window.DuoAuth = {
   saveUsers(users) {
     localStorage.setItem('duowallet_users', JSON.stringify(users));
   },
+
+  ROLE_LABELS: {
+    super_admin: 'Super Admin',
+    admin_finance: 'Admin Fitur A (Keuangan)',
+    admin_ai: 'Admin Fitur B (Copilot & AI)',
+    user: 'Regular User'
+  },
+
+  ADMIN_ROLES: ['super_admin', 'admin_finance', 'admin_ai'],
+
+  roleLabel(role) {
+    return this.ROLE_LABELS[role] || 'Regular User';
+  },
+
+  // --- Pure guards (dapat diuji tanpa DOM/localStorage) ---
+  countSuperAdmins(users) {
+    return (users || []).filter(u => u && u.role === 'super_admin').length;
+  },
+
+  canModifyRole(users, targetId, newRole) {
+    const list = users || [];
+    const target = list.find(u => u.id === targetId);
+    if (!target) return { allowed: false, message: 'Pengguna tidak ditemukan' };
+    if (!this.ROLE_LABELS[newRole]) return { allowed: false, message: 'Role tidak valid' };
+    if (target.role === 'super_admin' && newRole !== 'super_admin' && this.countSuperAdmins(list) <= 1) {
+      return { allowed: false, message: 'Tidak dapat menurunkan Super Admin terakhir' };
+    }
+    return { allowed: true };
+  },
+
+  canDeleteUser(users, targetId, actorId) {
+    const list = users || [];
+    const target = list.find(u => u.id === targetId);
+    if (!target) return { allowed: false, message: 'Pengguna tidak ditemukan' };
+    if (targetId === actorId) return { allowed: false, message: 'Tidak dapat menghapus akun sendiri' };
+    if (target.role === 'super_admin' && this.countSuperAdmins(list) <= 1) {
+      return { allowed: false, message: 'Tidak dapat menghapus Super Admin terakhir' };
+    }
+    return { allowed: true };
+  },
+
+  validateNewUser(users, data) {
+    const list = users || [];
+    const name = String((data && data.name) || '').trim();
+    const email = String((data && data.email) || '').trim().toLowerCase();
+    const password = String((data && data.password) || '');
+    if (!name) return { ok: false, message: 'Nama wajib diisi' };
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { ok: false, message: 'Format email tidak valid' };
+    if (list.some(u => String(u.email || '').toLowerCase() === email)) {
+      return { ok: false, message: 'Email sudah terdaftar' };
+    }
+    if (password.length < 6) return { ok: false, message: 'Password minimal 6 karakter' };
+    if (!this.ROLE_LABELS[data && data.role]) return { ok: false, message: 'Role tidak valid' };
+    return { ok: true, name, email, password };
+  },
+
+  addUser(data) {
+    const users = this.getUsers();
+    const check = this.validateNewUser(users, data);
+    if (!check.ok) return { success: false, message: check.message };
+    const role = data.role;
+    const user = {
+      id: 'usr_' + Date.now(),
+      name: check.name,
+      email: check.email,
+      password: check.password,
+      role,
+      roleLabel: this.roleLabel(role),
+      avatarColor: data.avatarColor || '#6366F1',
+      avatarUrl: null,
+      phone: data.phone || '',
+      bio: data.bio || 'Akun dibuat oleh Super Admin'
+    };
+    users.push(user);
+    this.saveUsers(users);
+    return { success: true, user };
+  },
+
+  updateUser(userId, patch) {
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === userId);
+    if (idx === -1) return { success: false, message: 'Pengguna tidak ditemukan' };
+    const target = users[idx];
+    const nextRole = patch && patch.role ? patch.role : target.role;
+    if (patch && patch.role && patch.role !== target.role) {
+      const guard = this.canModifyRole(users, userId, patch.role);
+      if (!guard.allowed) return { success: false, message: guard.message };
+    }
+    if (patch && patch.email) {
+      const email = String(patch.email).trim().toLowerCase();
+      if (users.some(u => u.id !== userId && String(u.email || '').toLowerCase() === email)) {
+        return { success: false, message: 'Email sudah dipakai akun lain' };
+      }
+    }
+    const merged = {
+      ...target,
+      ...patch,
+      role: nextRole,
+      roleLabel: this.roleLabel(nextRole)
+    };
+    delete merged.passwordHash;
+    users[idx] = merged;
+    this.saveUsers(users);
+    const session = this.getCurrentUser();
+    if (session && session.id === userId) this.setCurrentUser(merged);
+    return { success: true, user: merged };
+  },
+
+  deleteUser(userId, actorId) {
+    const users = this.getUsers();
+    const guard = this.canDeleteUser(users, userId, actorId);
+    if (!guard.allowed) return { success: false, message: guard.message };
+    const next = users.filter(u => u.id !== userId);
+    this.saveUsers(next);
+    try {
+      localStorage.removeItem('duowallet_v2_data_' + userId);
+    } catch (e) {}
+    return { success: true };
+  },
+
+  changePassword(userId, oldPassword, newPassword) {
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === userId);
+    if (idx === -1) return { success: false, message: 'Pengguna tidak ditemukan' };
+    if (String(users[idx].password) !== String(oldPassword)) {
+      return { success: false, message: 'Kata sandi lama tidak sesuai' };
+    }
+    if (String(newPassword || '').length < 6) {
+      return { success: false, message: 'Kata sandi baru minimal 6 karakter' };
+    }
+    users[idx] = { ...users[idx], password: String(newPassword) };
+    this.saveUsers(users);
+    const session = this.getCurrentUser();
+    if (session && session.id === userId) this.setCurrentUser(users[idx]);
+    return { success: true };
+  },
+
+  resetPassword(userId, newPassword) {
+    const users = this.getUsers();
+    const idx = users.findIndex(u => u.id === userId);
+    if (idx === -1) return { success: false, message: 'Pengguna tidak ditemukan' };
+    if (String(newPassword || '').length < 6) {
+      return { success: false, message: 'Kata sandi minimal 6 karakter' };
+    }
+    users[idx] = { ...users[idx], password: String(newPassword) };
+    this.saveUsers(users);
+    return { success: true };
+  },
   getCurrentUser() {
     try {
       const stored = localStorage.getItem('duowallet_session_user');
@@ -726,6 +968,9 @@ window.DuoAuth = {
     return null;
   },
   setCurrentUser(user) {
+    const prevUser = this.getCurrentUser();
+    const switched = !prevUser || !user || prevUser.id !== user.id;
+
     if (user) {
       localStorage.setItem('duowallet_session_user', JSON.stringify(user));
       if (window.DuoState) {
@@ -737,6 +982,14 @@ window.DuoAuth = {
         DuoState.data = JSON.parse(JSON.stringify(DataBible));
         DuoState.data.currentUser = null;
       }
+    }
+
+    // Isolasi sesi chat antar-akun: jangan pernah membawa riwayat/percakapan
+    // milik user sebelumnya ke user berikutnya di tab yang sama.
+    if (switched && window.DuoState) {
+      DuoState.aiChatHistory = [];
+      DuoState.isAiBusy = false;
+      DuoState.isAiOpen = false;
     }
   },
   login(email, password) {
@@ -852,7 +1105,8 @@ window.DuoState = {
         }
       } else if (sessionUser) {
         // Akun demo bawaan mendapat template DataBible lengkap
-        const isDemo = ['usr_rina', 'usr_dimas', 'usr_admin', 'usr_finance', 'usr_ai'].includes(sessionUser.id);
+        const demoIds = ['usr_rina', 'usr_dimas', 'adm_super', 'adm_finance', 'adm_ai', 'usr_admin', 'usr_finance', 'usr_ai'];
+        const isDemo = demoIds.includes(sessionUser.id);
         if (isDemo) {
           this.data = JSON.parse(JSON.stringify(DataBible));
           if (sessionUser.id === 'usr_dimas') {
@@ -874,12 +1128,9 @@ window.DuoState = {
         this.lang = savedLang;
       }
       
-      // Sync custom siteConfig
-      const savedSite = localStorage.getItem('duowallet_site_config');
-      if (savedSite) {
-        try {
-          this.data.siteConfig = { ...this.data.siteConfig, ...JSON.parse(savedSite) };
-        } catch(e) {}
+      // SiteConfig global adalah sumber kebenaran branding/fitur (lintas user)
+      if (window.SiteConfig) {
+        this.data.siteConfig = SiteConfig.get();
       }
     } catch (e) {
       console.warn('Persistence init skipped', e);
@@ -937,7 +1188,8 @@ window.DuoState = {
   reset() {
     this.data = JSON.parse(JSON.stringify(DataBible));
     try {
-      localStorage.removeItem('duowallet_v2_data');
+      const user = (window.DuoAuth && DuoAuth.getCurrentUser()) || (this.data && this.data.currentUser);
+      if (user) localStorage.removeItem('duowallet_v2_data_' + user.id);
     } catch (e) {}
   },
   

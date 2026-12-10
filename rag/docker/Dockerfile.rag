@@ -11,6 +11,12 @@ ENV PYTHONUNBUFFERED=1 \
     EMBED_MODEL=nomic-embed-text \
     RAG_TOP_K=5 \
     OPENSEARCH_INDEX=nala-academic-docs \
+    RAG_MAX_CHUNK=800 \
+    RAG_CHUNK_OVERLAP=160 \
+    RAG_MIN_CHUNK=120 \
+    VISION_MODEL=llama3.2-vision:11b \
+    VISION_MODEL_FALLBACKS=llava:7b,llava-llama3:8b,moondream:latest \
+    MAX_IMAGE_MB=10 \
     RAG_PORT=8000
 EXPOSE 8000
 CMD ["python3", "rag_engine.py", "--serve"]

@@ -26,6 +26,8 @@
     renderSidebar() {
       const el = document.getElementById('desktop-sidebar-container');
       if (!el) return;
+      const collabEnabled = window.SiteConfig ? SiteConfig.isEnabled('collabSpace') : true;
+      if (!collabEnabled && this.activeSpace === 'collab') this.activeSpace = 'personal';
       const isCollab = this.activeSpace === 'collab';
       const isId = DuoState.lang === 'id';
       const sid = DuoState.currentScreen;
@@ -42,7 +44,7 @@
             <span class="ring ring--dimas"></span>
           </div>
           <div>
-            <strong class="desktop-brand-title">DuoWallet</strong>
+            <strong class="desktop-brand-title">${Security.escapeHtml((window.SiteConfig ? SiteConfig.get().appName : '') || 'DuoWallet')}</strong>
             <span class="desktop-brand-sub">${window.t ? window.t('smartLedger') : 'Keuangan Cerdas'}</span>
           </div>
         </div>
@@ -55,7 +57,7 @@
               <span class="desk-ws-name">${window.t ? window.t('personal') : 'Pribadi'}</span>
               <span class="desk-ws-val">${DuoState.maskAmounts ? '••••' : formatMoney(pBal)}</span>
             </button>
-            <button type="button" class="desk-ws-tab ${isCollab ? 'active collab' : ''}" onclick="DesktopShell.setSpace('collab')">
+            <button type="button" class="desk-ws-tab desk-ws-collab ${isCollab ? 'active collab' : ''} ${collabEnabled ? '' : 'feature-hidden'}" onclick="DesktopShell.setSpace('collab')">
               <span class="material-symbols-rounded icon-sm">group</span>
               <span class="desk-ws-name">${window.t ? window.t('collab') : 'Bersama'}</span>
               <span class="desk-ws-val">${DuoState.maskAmounts ? '••••' : formatMoney(cBal)}</span>
@@ -160,10 +162,11 @@
         </button>
 
         <!-- DuoAI Copilot Trigger -->
+        ${(window.SiteConfig ? SiteConfig.isEnabled('aiCopilot') : true) ? `
         <button type="button" class="desk-head-btn ${DuoState.isAiOpen ? 'active' : ''}" onclick="DesktopShell.toggleAi()" title="DuoAI Copilot">
           <span class="material-symbols-rounded text-indigo">auto_awesome</span>
           <span>DuoAI Copilot</span>
-        </button>
+        </button>` : ''}
 
         <!-- Switch to Mobile Frame View -->
         <button type="button" class="desk-head-btn" onclick="UI.toggleViewMode()" title="Beralih ke Tampilan Mobile Phone">
@@ -220,7 +223,7 @@
     return `
       <div class="desktop-dashboard">
         <div class="desktop-stats-row">
-          <div class="desk-stat-card safe" onclick="Router.navigate('S43')">
+          <div class="desk-stat-card safe ${(window.SiteConfig && !SiteConfig.isEnabled('safeToSpend')) ? 'feature-hidden' : ''}" onclick="Router.navigate('S43')">
             <span class="text-xs font-semibold text-secondary uppercase">${window.t ? window.t('safeToSpend') : 'Aman Belanja'}</span>
             <div class="desk-stat-val">${DuoState.maskAmounts ? 'Rp ••••••' : formatMoney(DuoState.getSafeToSpendDaily())}<span class="text-xs">${window.t ? window.t('perDay') : '/hari'}</span></div>
             <div class="desk-stat-foot text-xs text-teal">✓ ${window.t ? window.t('safePace') : 'Pace sehat'}</div>
@@ -370,6 +373,10 @@
       if (window.UI && window.UI.showToast) UI.showToast('Silakan login terlebih dahulu untuk mengakses DuoAI');
       return;
     }
+    if (window.SiteConfig && !SiteConfig.isEnabled('aiCopilot')) {
+      if (window.UI && window.UI.showToast) UI.showToast('Fitur DuoAI sedang dinonaktifkan oleh administrator');
+      return;
+    }
     DuoState.isAiOpen = !DuoState.isAiOpen;
     this.syncAiPanel();
   };
@@ -447,25 +454,30 @@
     }
   };
 
+  DesktopShell.setAiPanelVisibility = function (visible) {
+    const panel = document.getElementById('desktop-ai-panel');
+    if (!panel) return;
+    if (visible) panel.classList.add('open');
+    else panel.classList.remove('open');
+  };
+
   DesktopShell.renderAiMessages = function() {
     const c = document.getElementById('desk-ai-messages');
     if (!c) return;
     if (!DuoState.aiChatHistory || DuoState.aiChatHistory.length === 0) {
       if (window.UI && window.UI.initAiWelcomeMessage) UI.initAiWelcomeMessage();
     }
+    if (window.DuoChat) {
+      window.DuoChat.renderMessages(c, DuoState.aiChatHistory);
+      return;
+    }
+    // Fallback minimal bila DuoChat belum siap
     c.innerHTML = (DuoState.aiChatHistory || []).map(m => {
       const isBot = m.role === 'assistant';
-      const safe = window.Security ? window.Security.renderSafeMarkdown(m.text || '') : (m.text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>').replace(/\n/g, '<br/>');
-      const timeSafe = window.Security ? window.Security.escapeHtml(m.time || '') : (m.time || '');
-      return `
-        <div class="ai-msg-bubble ${isBot ? 'ai-bubble-bot' : 'ai-bubble-user'}">
-          ${isBot ? '<div class="ai-bubble-avatar"><span class="material-symbols-rounded">auto_awesome</span></div>' : ''}
-          <div class="ai-msg-content">
-            <div class="ai-bubble-text">${safe}</div>
-            <span class="ai-msg-time">${timeSafe}</span>
-          </div>
-        </div>
-      `;
+      const safe = window.Security ? window.Security.renderSafeMarkdown(m.text || '') : (m.text || '');
+      return `<div class="ai-msg-bubble ${isBot ? 'ai-bubble-bot' : 'ai-bubble-user'}">
+        <div class="ai-msg-content"><div class="ai-bubble-text">${safe}</div></div>
+      </div>`;
     }).join('');
     c.scrollTop = c.scrollHeight;
   };
@@ -473,6 +485,13 @@
   DesktopShell.renderAiQuickChips = function() {
     const el = document.getElementById('desk-ai-quick-chips');
     if (!el) return;
+    const enabled = window.SiteConfig ? SiteConfig.isEnabled('quickChips') : true;
+    const bar = el.closest('.desk-ai-prompts-bar');
+    if (bar) bar.classList.toggle('feature-hidden', !enabled);
+    if (!enabled) {
+      el.innerHTML = '';
+      return;
+    }
     const isId = DuoState.lang === 'id';
     const isSu = DuoState.lang === 'su';
     const chips = isSu ? [
@@ -507,31 +526,11 @@
   DesktopShell.handleAiSubmit = function() {
     const input = document.getElementById('desk-ai-input');
     if (!input) return;
-    const text = input.value.trim();
-    if (!text) return;
-    const now = new Date();
-    const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-    DuoState.aiChatHistory.push({ role: 'user', text, time: timeStr });
-    input.value = '';
-    this.renderAiMessages();
-    const loadingTimeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-    const loadingMsg = { role: 'assistant', text: '...', time: loadingTimeStr, isLoading: true };
-    DuoState.aiChatHistory.push(loadingMsg);
-    this.renderAiMessages();
-
-    Promise.resolve(window.UI && window.UI.generateAiResponse ? UI.generateAiResponse(text) : 'OK')
-      .then(reply => {
-        const idx = DuoState.aiChatHistory.indexOf(loadingMsg);
-        if (idx !== -1) DuoState.aiChatHistory.splice(idx, 1);
-        DuoState.aiChatHistory.push({ role: 'assistant', text: reply, time: loadingTimeStr });
-        this.renderAiMessages();
-      })
-      .catch(() => {
-        const idx = DuoState.aiChatHistory.indexOf(loadingMsg);
-        if (idx !== -1) DuoState.aiChatHistory.splice(idx, 1);
-        DuoState.aiChatHistory.push({ role: 'assistant', text: 'Maaf, terjadi kendala saat memproses jawaban.', time: loadingTimeStr });
-        this.renderAiMessages();
-      });
+    if (window.DuoChat && DuoChat.submit) {
+      DuoChat.submit(input.value, input);
+      return;
+    }
+    if (window.UI && UI.handleAiSubmit) UI.handleAiSubmit();
   };
 })();
 

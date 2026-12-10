@@ -20,6 +20,15 @@
         }
       }
 
+      // Feature gate: Collab Space dinonaktifkan oleh Super Admin
+      if (window.SiteConfig && !SiteConfig.isEnabled('collabSpace')) {
+        const num = parseInt(String(screenId).replace('S', ''), 10);
+        if (num >= 26 && num <= 33) {
+          if (window.UI && UI.showToast) UI.showToast('Collab Space sedang dinonaktifkan oleh administrator');
+          screenId = 'S12';
+        }
+      }
+
       DuoState.currentScreen = screenId;
       DuoState.screenParams = params;
       if (DuoState.history[DuoState.history.length - 1] !== screenId) {
@@ -84,6 +93,8 @@
 
     renderApp(params = {}) {
       const screenId = DuoState.currentScreen;
+      // Selalu sinkronkan tema tersimpan (membatalkan preview yang tidak disimpan)
+      if (window.UI && UI.applySiteConfig) UI.applySiteConfig();
       const container = document.getElementById('screen-container');
       if (container && Screens['render' + screenId]) {
         container.innerHTML = Screens['render' + screenId](params);
@@ -121,15 +132,41 @@
         }
       }
 
-      // DuoAI Floating FAB button visibility guard
+      // Feature gating: sembunyikan menu Collab jika fitur dimatikan Super Admin
+      const collabEnabled = window.SiteConfig ? SiteConfig.isEnabled('collabSpace') : true;
+      const navCollab = document.getElementById('nav-collab');
+      if (navCollab) navCollab.classList.toggle('feature-hidden', !collabEnabled);
+      const collabWidget = document.querySelector('.desk-ws-collab');
+      if (collabWidget) collabWidget.classList.toggle('feature-hidden', !collabEnabled);
+
+      // Safe-to-Spend widget visibility
+      const safeEnabled = window.SiteConfig ? SiteConfig.isEnabled('safeToSpend') : true;
+      const quickWidget = document.querySelector('.desktop-quick-widget');
+      if (quickWidget) quickWidget.classList.toggle('feature-hidden', !safeEnabled);
+
+      // DuoAI Floating FAB button visibility guard (auth + feature toggle)
       const fabBtn = document.getElementById('ai-fab-btn');
       const activeUser = window.DuoAuth ? DuoAuth.getCurrentUser() : null;
+      const aiEnabled = window.SiteConfig ? SiteConfig.isEnabled('aiCopilot') : true;
       if (fabBtn) {
-        if (activeUser && screenNum >= 12 && screenNum <= 44) {
+        if (activeUser && aiEnabled && screenNum >= 12 && screenNum <= 44) {
           fabBtn.style.display = '';
         } else {
           fabBtn.style.display = 'none';
         }
+      }
+      if (!aiEnabled) {
+        const drawer = document.getElementById('ai-chat-drawer');
+        const backdrop = document.getElementById('ai-chat-backdrop');
+        if (drawer) drawer.classList.remove('open');
+        if (backdrop) backdrop.classList.remove('open');
+        DuoState.isAiOpen = false;
+        if (window.DesktopShell && DesktopShell.setAiPanelVisibility) DesktopShell.setAiPanelVisibility(false);
+      }
+
+      // Admin: perbarui status runtime AI setelah render
+      if (screenId === 'S46' && window.UI && UI.refreshAiRuntimeStatus) {
+        window.setTimeout(() => UI.refreshAiRuntimeStatus(), 60);
       }
     },
 
@@ -137,22 +174,236 @@
       const navButtons = document.querySelectorAll('.bottom-nav-item');
       navButtons.forEach(btn => btn.classList.remove('active'));
       const num = parseInt(screenId.replace('S', ''), 10);
-      if (num >= 12 && num <= 25) {
-        const el = document.getElementById('nav-personal');
+      if (num === 19 || num === 20 || num === 21 || num === 31) {
+        const el = document.getElementById('nav-budgets');
         if (el) el.classList.add('active');
       } else if (num >= 26 && num <= 33) {
         const el = document.getElementById('nav-collab');
         if (el) el.classList.add('active');
-      } else if (num === 19 || num === 20 || num === 21 || num === 31) {
-        const el = document.getElementById('nav-budgets');
-        if (el) el.classList.add('active');
       } else if (num >= 34 && num <= 37) {
         const el = document.getElementById('nav-wallets');
+        if (el) el.classList.add('active');
+      } else if (num >= 12 && num <= 25) {
+        const el = document.getElementById('nav-personal');
         if (el) el.classList.add('active');
       } else {
         const el = document.getElementById('nav-more');
         if (el) el.classList.add('active');
       }
+    }
+  };
+
+  // ==========================================================================
+  // DuoChat — renderer pesan bersama (drawer mobile & panel desktop)
+  // ==========================================================================
+  window.DuoChat = {
+    emptyStateHtml() {
+      const lang = DuoState.lang || 'id';
+      const title = lang === 'en' ? 'DuoAI is ready to help'
+        : (lang === 'su' ? 'DuoAI siap ngabantos' : 'DuoAI siap membantu');
+      const sub = lang === 'en'
+        ? 'Ask about balances, budgets, split bills, or official campus documents.'
+        : (lang === 'su'
+          ? 'Taroskeun ngeunaan saldo, anggaran, patungan, atanapi dokumén resmi kampus.'
+          : 'Tanyakan saldo, anggaran, patungan, atau dokumen resmi kampus.');
+      return `
+        <div class="ai-empty-state">
+          <div class="ai-empty-orb"><span class="material-symbols-rounded">auto_awesome</span></div>
+          <h4>${title}</h4>
+          <p>${sub}</p>
+        </div>`;
+    },
+
+    renderMessage(msg, index, isLastAssistant) {
+      const isBot = msg.role === 'assistant';
+      if (isBot && msg.isLoading) {
+        return `
+          <div class="ai-msg-bubble ai-bubble-bot">
+            <div class="ai-bubble-avatar"><span class="material-symbols-rounded">auto_awesome</span></div>
+            <div class="ai-msg-content">
+              <div class="ai-typing" role="status" aria-label="DuoAI sedang mengetik">
+                <span></span><span></span><span></span>
+              </div>
+            </div>
+          </div>`;
+      }
+
+      const body = Security.renderSafeMarkdown(msg.text || '');
+      const imgHtml = msg.image ? `
+        <div class="ai-msg-image">
+          <img src="${Security.escapeHtml(msg.image)}" alt="Gambar yang diunggah" loading="lazy" />
+        </div>` : '';
+      const sources = Array.isArray(msg.sources) ? msg.sources : [];
+      const sourceHtml = (isBot && sources.length) ? `
+        <div class="ai-sources">
+          ${sources.map(s => {
+            const raw = String((s && s.source) || 'sumber');
+            const name = raw.split(' > ')[0];
+            const score = (s && typeof s.score === 'number') ? Math.round(s.score * 100) + '%' : '';
+            return `<span class="ai-source-chip" title="${Security.escapeHtml(raw)}">
+              <span class="material-symbols-rounded">description</span>
+              ${Security.escapeHtml(name)}
+              ${score ? `<span class="ai-source-score">${score}</span>` : ''}
+            </span>`;
+          }).join('')}
+        </div>` : '';
+
+      const actions = isBot ? `
+        <div class="ai-msg-actions">
+          <button type="button" class="ai-msg-action-btn" onclick="DuoChat.copyMessage(${index})" title="Salin jawaban">
+            <span class="material-symbols-rounded">content_copy</span> Salin
+          </button>
+          ${isLastAssistant ? `
+          <button type="button" class="ai-msg-action-btn" onclick="DuoChat.regenerate()" title="Buat ulang jawaban terakhir">
+            <span class="material-symbols-rounded">refresh</span> Ulangi
+          </button>` : ''}
+          <button type="button" class="ai-msg-action-btn" onclick="DuoChat.rateMessage(${index}, 1)" title="Jawaban membantu">
+            <span class="material-symbols-rounded">thumb_up</span>
+          </button>
+          <button type="button" class="ai-msg-action-btn" onclick="DuoChat.rateMessage(${index}, 0)" title="Jawaban kurang tepat">
+            <span class="material-symbols-rounded">thumb_down</span>
+          </button>
+        </div>` : '';
+
+      return `
+        <div class="ai-msg-bubble ${isBot ? 'ai-bubble-bot' : 'ai-bubble-user'}">
+          ${isBot ? '<div class="ai-bubble-avatar"><span class="material-symbols-rounded">auto_awesome</span></div>' : ''}
+          <div class="ai-msg-content">
+            ${imgHtml}
+            <div class="ai-bubble-text">${body}</div>
+            ${sourceHtml}
+            <span class="ai-msg-time">${Security.escapeHtml(msg.time || '')}</span>
+            ${actions}
+          </div>
+        </div>`;
+    },
+
+    renderMessages(container, history) {
+      if (!container) return;
+      const list = history || [];
+      if (!list.length) {
+        container.innerHTML = this.emptyStateHtml();
+        return;
+      }
+      let lastAssistant = -1;
+      list.forEach((m, i) => {
+        if (m.role === 'assistant' && !m.isLoading) lastAssistant = i;
+      });
+      container.innerHTML = list.map((m, i) => this.renderMessage(m, i, i === lastAssistant)).join('');
+      container.scrollTop = container.scrollHeight;
+    },
+
+    copyMessage(index) {
+      const msg = (DuoState.aiChatHistory || [])[index];
+      if (!msg) return;
+      const text = String(msg.text || '');
+      const done = () => { if (window.UI && UI.showToast) UI.showToast('Jawaban disalin ke clipboard'); };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done).catch(() => this._fallbackCopy(text, done));
+      } else {
+        this._fallbackCopy(text, done);
+      }
+    },
+
+    _fallbackCopy(text, done) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        ta.remove();
+        done();
+      } catch (e) {}
+    },
+
+    regenerate() {
+      if (window.UI && UI.regenerateAiAnswer) UI.regenerateAiAnswer();
+    },
+
+    /** Feedback 👍/👎 untuk jawaban asisten -> Langfuse Score via /rag/feedback. */
+    rateMessage(index, value) {
+      const msg = (DuoState.aiChatHistory || [])[index];
+      if (!msg) return;
+      const traceId = msg.traceId || this._lastTraceId || (window.UI && UI._lastChatMeta && UI._lastChatMeta.traceId) || null;
+      if (window.UI && UI.sendFeedback) UI.sendFeedback(traceId, value);
+    },
+
+    /** Alur submit chat bersama untuk drawer mobile & panel desktop. */
+    submit(text, inputEl, opts = {}) {
+      if (DuoState.isAiBusy) {
+        if (window.UI && UI.showToast) UI.showToast('Tunggu jawaban sebelumnya selesai dulu');
+        return;
+      }
+      const clean = String(text || '').trim();
+      const attachment = opts.image || this._pendingImage || null;
+      if (!clean && !attachment) return;
+
+      const now = new Date();
+      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+
+      if (!opts.skipUserPush) {
+        // Simpan hanya data URL kecil agar localStorage tidak penuh
+        const thumb = attachment && attachment.dataUrl && attachment.dataUrl.length < 400000
+          ? attachment.dataUrl : (attachment ? attachment.previewUrl : null);
+        DuoState.aiChatHistory.push({
+          role: 'user',
+          text: clean || 'Jelaskan gambar ini.',
+          time: timeStr,
+          image: thumb || null
+        });
+      }
+      this._pendingImage = null;
+      if (window.UI && UI.clearAiAttachment) UI.clearAiAttachment();
+      if (inputEl) {
+        inputEl.value = '';
+        if (window.UI && UI.autoResizeAiInput) UI.autoResizeAiInput(inputEl);
+      }
+
+      const loadingMsg = { role: 'assistant', text: '...', time: timeStr, isLoading: true };
+      DuoState.aiChatHistory.push(loadingMsg);
+
+      const renderAll = () => {
+        if (window.UI) UI.renderAiMessages();
+        if (window.DesktopShell && DesktopShell.renderAiMessages) DesktopShell.renderAiMessages();
+      };
+      const finish = () => {
+        if (window.UI) UI.setAiBusy(false);
+        renderAll();
+      };
+
+      if (window.UI) UI.setAiBusy(true);
+      renderAll();
+
+      const runner = attachment && attachment.dataUrl
+        ? (window.UI ? UI.generateVisionResponse(clean, attachment.dataUrl) : '')
+        : (window.UI ? UI.generateAiResponse(clean) : '');
+
+      return Promise.resolve(runner)
+        .then(reply => {
+          const idx = DuoState.aiChatHistory.indexOf(loadingMsg);
+          if (idx === -1) { finish(); return; } // riwayat dibersihkan/diganti saat request berjalan
+          DuoState.aiChatHistory.splice(idx, 1);
+          const meta = (window.UI && UI._lastChatMeta) || {};
+          this._lastTraceId = meta.traceId || null;
+          DuoState.aiChatHistory.push({
+            role: 'assistant',
+            text: reply,
+            time: timeStr,
+            sources: meta.sources || [],
+            traceId: meta.traceId || null
+          });
+          finish();
+        })
+        .catch(() => {
+          const idx = DuoState.aiChatHistory.indexOf(loadingMsg);
+          if (idx === -1) { finish(); return; }
+          DuoState.aiChatHistory.splice(idx, 1);
+          DuoState.aiChatHistory.push({ role: 'assistant', text: 'Maaf, terjadi kendala saat memproses jawaban.', time: timeStr });
+          finish();
+        });
     }
   };
 
@@ -348,6 +599,7 @@
         if (c) tx.category = Security.sanitizeText(c.value, 40) || tx.category;
         if (n) tx.notes = Security.sanitizeText(n.value, 150);
       }
+      DuoState.persist();
       this.showToast('Changes saved');
       Router.navigate('S17', { txId });
     },
@@ -527,6 +779,7 @@
         tx.dimasOwes = Math.round(Math.abs(tx.amount) / 2);
         tx.isSettled = false;
       }
+      DuoState.persist();
       Router.closeOverlay();
       this.showToast('Shared with Dimas');
       Router.navigate('S17', { txId });
@@ -591,6 +844,8 @@
 
     logOut() {
       if (window.DuoAuth) DuoAuth.logout();
+      this.resetChatUi();
+      this.applySiteConfig();
       Router.closeDialog();
       this.showToast('Berhasil keluar dari akun');
       Router.navigate('S04');
@@ -617,6 +872,7 @@
       }
       const res = DuoAuth.login(email, password);
       if (res.success) {
+        this.applySiteConfig();
         this.showToast(`Selamat datang, ${res.user.name}!`);
         if (['super_admin', 'admin_finance', 'admin_ai'].includes(res.user.role)) {
           Router.navigate('S46');
@@ -686,6 +942,8 @@
       const target = users.find(u => u.id === userId);
       if (target) {
         DuoAuth.setCurrentUser(target);
+        this.resetChatUi();
+        this.applySiteConfig();
         this.showToast(`Beralih ke akun ${target.name} (${target.roleLabel || target.role})`);
         if (['super_admin', 'admin_finance', 'admin_ai'].includes(target.role)) {
           Router.navigate('S46');
@@ -694,69 +952,389 @@
         }
       }
     },
+    applySiteConfig() {
+      if (!window.SiteConfig) return;
+      const cfg = SiteConfig.get();
+      const vars = SiteConfig.resolveVars(cfg);
+      const root = document.documentElement;
+      root.style.setProperty('--brand-primary', vars.primary);
+      root.style.setProperty('--brand-accent', vars.accent);
+      root.style.setProperty('--indigo', vars.primary);
+      root.classList.toggle('dark', !!cfg.darkMode);
+
+      const themeMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeMeta) themeMeta.setAttribute('content', cfg.darkMode ? '#0b1120' : '#f8fafc');
+
+      document.title = (cfg.appName || 'DuoWallet') + (cfg.tagline ? ' — ' + cfg.tagline : '');
+
+      const brandTitle = document.querySelector('.desktop-brand-title');
+      if (brandTitle) brandTitle.textContent = cfg.appName || 'DuoWallet';
+
+      if (window.DuoState && DuoState.data) DuoState.data.siteConfig = cfg;
+      this.renderAnnouncement(cfg);
+    },
+
+    renderAnnouncement(cfg) {
+      const text = String((cfg && cfg.announcement) || '').trim();
+      let dismissed = '';
+      try {
+        dismissed = sessionStorage.getItem('duoai_announcement_dismissed') || '';
+      } catch (e) {}
+      const show = text && dismissed !== text;
+      const html = show
+        ? `<span class="material-symbols-rounded">campaign</span>
+           <span class="app-announcement-text">${Security.escapeHtml(text)}</span>
+           <button type="button" class="app-announcement-close" onclick="UI.dismissAnnouncement()" aria-label="Tutup pengumuman">
+             <span class="material-symbols-rounded">close</span>
+           </button>`
+        : '';
+      ['app-announcement', 'desktop-announcement'].forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.innerHTML = html;
+        el.style.display = show ? 'flex' : 'none';
+      });
+
+      const frame = document.getElementById('prototype-frame');
+      if (frame) frame.classList.toggle('has-announcement', show);
+    },
+
+    dismissAnnouncement() {
+      try {
+        const cfg = window.SiteConfig ? SiteConfig.get() : {};
+        sessionStorage.setItem('duoai_announcement_dismissed', String(cfg.announcement || ''));
+      } catch (e) {}
+      ['app-announcement', 'desktop-announcement'].forEach(id => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.innerHTML = '';
+        el.style.display = 'none';
+      });
+      const frame = document.getElementById('prototype-frame');
+      if (frame) frame.classList.remove('has-announcement');
+    },
+
     handleSaveSiteConfig() {
       const appName = document.getElementById('cfg-app-name')?.value.trim() || 'DuoWallet';
       const tagline = document.getElementById('cfg-tagline')?.value.trim() || '';
       const announcement = document.getElementById('cfg-announcement')?.value.trim() || '';
       const primaryColor = document.getElementById('cfg-primary-color')?.value || '#6366F1';
       const accentColor = document.getElementById('cfg-accent-color')?.value || '#10B981';
+      const darkMode = !!document.getElementById('cfg-dark-mode')?.checked;
 
-      if (!DuoState.data.siteConfig) DuoState.data.siteConfig = {};
-      DuoState.data.siteConfig.appName = appName;
-      DuoState.data.siteConfig.tagline = tagline;
-      DuoState.data.siteConfig.announcement = announcement;
-      DuoState.data.siteConfig.primaryColor = primaryColor;
-      DuoState.data.siteConfig.accentColor = accentColor;
+      SiteConfig.save({ appName, tagline, announcement, primaryColor, accentColor, darkMode });
+      this.applySiteConfig();
+      this.showToast('Konfigurasi UI berhasil diterapkan & tersimpan!');
+      Router.renderApp();
+    },
 
-      document.documentElement.style.setProperty('--color-primary', primaryColor);
-      document.documentElement.style.setProperty('--color-accent', accentColor);
-      document.title = appName + (tagline ? ' - ' + tagline : '');
+    applyThemePreset(presetKey) {
+      const preset = (window.SiteConfig && SiteConfig.PRESETS[presetKey]) || null;
+      if (!preset) return;
+      SiteConfig.save({ primaryColor: preset.primaryColor, accentColor: preset.accentColor });
+      this.applySiteConfig();
+      this.showToast(`Tema "${preset.label}" diterapkan`);
+      Router.navigate('S46');
+    },
 
-      DuoState.save();
-      this.showToast('Konfigurasi UI berhasil diterapkan!');
+    previewThemeColor() {
+      const primary = document.getElementById('cfg-primary-color')?.value;
+      const accent = document.getElementById('cfg-accent-color')?.value;
+      const root = document.documentElement;
+      if (primary) {
+        root.style.setProperty('--brand-primary', primary);
+        root.style.setProperty('--indigo', primary);
+      }
+      if (accent) root.style.setProperty('--brand-accent', accent);
+    },
+
+    toggleDarkMode(enabled) {
+      SiteConfig.save({ darkMode: !!enabled });
+      this.applySiteConfig();
       Router.renderApp();
     },
 
     resetSiteConfig() {
-      DuoState.data.siteConfig = {
-        appName: 'DuoWallet',
-        tagline: 'Your money. Together when you choose.',
-        primaryColor: '#6366F1',
-        accentColor: '#10B981',
-        announcement: '',
-        featuresEnabled: { aiCopilot: true, collabSpace: true, safeToSpend: true }
-      };
-      document.documentElement.style.setProperty('--color-primary', '#6366F1');
-      document.documentElement.style.setProperty('--color-accent', '#10B981');
-      DuoState.save();
+      SiteConfig.reset();
+      this.applySiteConfig();
       this.showToast('Pengaturan UI dikembalikan ke default');
       Router.renderApp();
     },
 
     handleSaveAiConfig() {
-      const input = (document.getElementById('admin-ai-endpoint')?.value || '').trim().replace(/\/+$/, '');
-      if (input) {
-        localStorage.setItem('duoai_endpoint', input);
-        this.showToast(`Endpoint AI tersimpan: ${input}`);
+      const raw = (document.getElementById('admin-ai-endpoint')?.value || '').trim();
+      const clean = raw.replace(/\/+$/, '');
+      if (!clean) {
+        localStorage.removeItem('duoai_endpoint');
+        this.showToast('Endpoint dikosongkan — AI memakai mode same-origin (/api via nginx)');
+        Router.navigate('S46');
+        return;
       }
+      if (!/^https?:\/\/[^\s]+$/i.test(clean)) {
+        this.showToast('URL tidak valid. Gunakan format http:// atau https://');
+        return;
+      }
+      localStorage.setItem('duoai_endpoint', clean);
+      this.showToast(`Endpoint AI tersimpan: ${clean}`);
+      Router.navigate('S46');
     },
 
-    async testAiEndpointConnection() {
+    async checkAiRuntime() {
       const ep = (localStorage.getItem('duoai_endpoint') || '').replace(/\/+$/, '');
-      this.showToast('Menguji sambungan AI...');
       try {
         const ctrl = new AbortController();
         const tid = setTimeout(() => ctrl.abort(), 6000);
         const res = await fetch(`${ep}/api/tags`, { method: 'GET', signal: ctrl.signal });
         clearTimeout(tid);
-        if (res.ok) {
-          this.showToast('✅ Berhasil terhubung ke endpoint AI Cloudflare!');
-        } else {
-          this.showToast(`Koneksi aktif (HTTP ${res.status})`);
-        }
+        if (!res.ok) return { online: false, status: res.status, endpoint: ep || 'same-origin' };
+        const data = await res.json().catch(() => ({}));
+        return {
+          online: true,
+          status: res.status,
+          endpoint: ep || 'same-origin',
+          models: (data.models || []).map(m => m.name)
+        };
       } catch (e) {
-        this.showToast('Endpoint merespons atau tunnel aktif.');
+        return { online: false, status: 0, endpoint: ep || 'same-origin', error: String((e && e.message) || e) };
       }
+    },
+
+    async testAiEndpointConnection() {
+      this.showToast('Menguji sambungan AI...');
+      const result = await this.checkAiRuntime();
+      this.showToast(result.online
+        ? '✅ AI runtime ONLINE — endpoint merespons normal'
+        : '❌ AI runtime OFFLINE — periksa Ollama atau URL endpoint');
+      this.refreshAiRuntimeStatus();
+      return result;
+    },
+
+    async refreshAiRuntimeStatus() {
+      const el = document.getElementById('admin-ai-runtime');
+      if (!el) return;
+      el.textContent = 'MEMERIKSA...';
+      el.style.color = 'var(--secondary)';
+      const r = await this.checkAiRuntime();
+      el.textContent = r.online ? 'ONLINE' : 'OFFLINE';
+      el.style.color = r.online ? '#059669' : '#DC2626';
+      const sub = document.getElementById('admin-ai-runtime-sub');
+      if (sub) {
+        sub.textContent = `${r.endpoint}${r.online ? ' · ' + (r.models || []).length + ' model tersedia' : ' · tidak merespons'}`;
+      }
+    },
+
+    // ------------------------------------------------------------------
+    // Admin: Manajemen Pengguna & RBAC
+    // ------------------------------------------------------------------
+    adminEditUser(userId) {
+      const users = DuoAuth.getUsers();
+      const u = users.find(x => x.id === userId);
+      if (!u) return;
+      const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = val; };
+      setVal('admin-user-id', u.id);
+      setVal('admin-user-name', u.name || '');
+      setVal('admin-user-email', u.email || '');
+      setVal('admin-user-password', '');
+      setVal('admin-user-role', u.role || 'user');
+      const title = document.getElementById('admin-user-form-title');
+      if (title) title.textContent = `✏️ Edit Pengguna: ${u.name}`;
+      const btn = document.getElementById('admin-user-save-btn');
+      if (btn) btn.innerHTML = '<span class="material-symbols-rounded icon-xs">save</span> Simpan Perubahan';
+      const form = document.getElementById('admin-user-form');
+      if (form && form.scrollIntoView) form.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    },
+
+    adminResetUserForm() {
+      const setVal = (id, val) => { const el = document.getElementById(id); if (el) el.value = val; };
+      setVal('admin-user-id', '');
+      setVal('admin-user-name', '');
+      setVal('admin-user-email', '');
+      setVal('admin-user-password', '');
+      setVal('admin-user-role', 'user');
+      const title = document.getElementById('admin-user-form-title');
+      if (title) title.textContent = '➕ Tambah Pengguna Baru';
+      const btn = document.getElementById('admin-user-save-btn');
+      if (btn) btn.innerHTML = '<span class="material-symbols-rounded icon-xs">person_add</span> Tambah Pengguna';
+    },
+
+    adminSaveUser() {
+      const getVal = id => (document.getElementById(id)?.value || '').trim();
+      const userId = getVal('admin-user-id');
+      const payload = {
+        name: getVal('admin-user-name'),
+        email: getVal('admin-user-email'),
+        password: getVal('admin-user-password'),
+        role: getVal('admin-user-role') || 'user'
+      };
+
+      if (userId) {
+        const patch = { name: payload.name, email: payload.email, role: payload.role };
+        if (payload.password) patch.password = payload.password;
+        const res = DuoAuth.updateUser(userId, patch);
+        if (!res.success) { this.showToast(res.message); return; }
+        this.showToast(`Pengguna ${res.user.name} diperbarui`);
+      } else {
+        const res = DuoAuth.addUser(payload);
+        if (!res.success) { this.showToast(res.message); return; }
+        this.showToast(`Pengguna ${res.user.name} ditambahkan`);
+      }
+      this.adminResetUserForm();
+      Router.navigate('S46');
+    },
+
+    adminChangeRole(userId, role) {
+      const res = DuoAuth.updateUser(userId, { role });
+      if (!res.success) {
+        this.showToast(res.message);
+        Router.navigate('S46');
+        return;
+      }
+      this.showToast(`Role ${res.user.name} diubah menjadi ${res.user.roleLabel}`);
+      Router.navigate('S46');
+    },
+
+    adminDeleteUser(userId) {
+      const me = DuoAuth.getCurrentUser() || {};
+      const users = DuoAuth.getUsers();
+      const target = users.find(u => u.id === userId);
+      if (!target) return;
+      if (!confirm(`Hapus akun "${target.name}" (${target.email})? Data keuangannya juga akan dihapus permanen.`)) return;
+      const res = DuoAuth.deleteUser(userId, me.id);
+      if (!res.success) { this.showToast(res.message); return; }
+      this.showToast(`Akun ${target.name} dihapus`);
+      Router.navigate('S46');
+    },
+
+    adminResetUserPassword(userId) {
+      const users = DuoAuth.getUsers();
+      const target = users.find(u => u.id === userId);
+      if (!target) return;
+      const next = prompt(`Kata sandi baru untuk ${target.name} (min. 6 karakter):`, '');
+      if (next === null) return;
+      const res = DuoAuth.resetPassword(userId, next);
+      if (!res.success) { this.showToast(res.message); return; }
+      this.showToast(`Kata sandi ${target.name} berhasil direset`);
+    },
+
+    // ------------------------------------------------------------------
+    // Admin: Kelola data user lain (baca localStorage per user)
+    // ------------------------------------------------------------------
+    adminReadUserData(userId) {
+      try {
+        const raw = localStorage.getItem('duowallet_v2_data_' + userId);
+        return raw ? JSON.parse(raw) : null;
+      } catch (e) {
+        return null;
+      }
+    },
+
+    adminViewUserData(userId) {
+      const target = DuoAuth.getUsers().find(u => u.id === userId);
+      const data = this.adminReadUserData(userId);
+      const box = document.getElementById('admin-user-data-preview');
+      if (!box) return;
+      if (!data) {
+        box.innerHTML = `<p class="text-xs text-secondary">Belum ada data tersimpan untuk <strong>${Security.escapeHtml(target ? target.name : userId)}</strong> (akun belum pernah login di browser ini).</p>`;
+        return;
+      }
+      const wallets = data.wallets || [];
+      const personal = wallets.filter(w => w.scope === 'personal').reduce((s, w) => s + (w.balance || 0), 0);
+      const collab = wallets.filter(w => w.scope === 'collab').reduce((s, w) => s + (w.balance || 0), 0);
+      const txs = (data.transactions || []).slice(0, 8);
+      box.innerHTML = `
+        <div class="flex justify-between items-center mb-2">
+          <strong class="text-sm">${Security.escapeHtml(target ? target.name : userId)}</strong>
+          <span class="text-xs text-secondary">${(data.transactions || []).length} transaksi</span>
+        </div>
+        <div class="text-xs text-secondary mb-2">
+          Pribadi: <strong>${formatMoney(personal)}</strong> · Bersama: <strong>${formatMoney(collab)}</strong>
+        </div>
+        <div class="admin-table-wrap">
+          <table class="admin-table">
+            <thead><tr><th>Tanggal</th><th>Keterangan</th><th>Kategori</th><th style="text-align:right;">Nominal</th></tr></thead>
+            <tbody>
+              ${txs.length ? txs.map(tx => `
+                <tr>
+                  <td>${Security.escapeHtml(tx.date || '-')}</td>
+                  <td>${Security.escapeHtml(tx.merchant || tx.title || 'Transaksi')}</td>
+                  <td>${Security.escapeHtml(tx.category || '-')}</td>
+                  <td style="text-align:right;font-weight:700;color:${(tx.amount || 0) < 0 ? '#DC2626' : '#059669'};">
+                    ${(tx.amount || 0) < 0 ? '−' : '+'} ${formatMoney(Math.abs(tx.amount || 0))}
+                  </td>
+                </tr>`).join('') : '<tr><td colspan="4" class="text-center text-secondary" style="padding:14px;">Belum ada transaksi.</td></tr>'}
+            </tbody>
+          </table>
+        </div>`;
+    },
+
+    adminResetUserData(userId) {
+      const target = DuoAuth.getUsers().find(u => u.id === userId);
+      if (!confirm(`Reset seluruh data keuangan ${target ? target.name : userId} ke kondisi awal?`)) return;
+      const me = DuoAuth.getCurrentUser() || {};
+      if (me.id === userId) {
+        DuoState.reset();
+        DuoState.persist();
+      } else {
+        try { localStorage.removeItem('duowallet_v2_data_' + userId); } catch (e) {}
+      }
+      this.showToast('Data pengguna direset');
+      Router.navigate('S46');
+    },
+
+    adminWipeUserTransactions(userId) {
+      const target = DuoAuth.getUsers().find(u => u.id === userId);
+      if (!confirm(`Hapus SEMUA transaksi milik ${target ? target.name : userId}?`)) return;
+      const me = DuoAuth.getCurrentUser() || {};
+      if (me.id === userId) {
+        DuoState.data.transactions = [];
+        DuoState.persist();
+      } else {
+        const data = this.adminReadUserData(userId);
+        if (data) {
+          data.transactions = [];
+          try { localStorage.setItem('duowallet_v2_data_' + userId, JSON.stringify(data)); } catch (e) {}
+        }
+      }
+      this.showToast('Transaksi pengguna dihapus');
+      Router.navigate('S46');
+    },
+
+    adminExportUserData(userId) {
+      const target = DuoAuth.getUsers().find(u => u.id === userId);
+      const data = this.adminReadUserData(userId);
+      if (!data) { this.showToast('Tidak ada data untuk diekspor'); return; }
+      try {
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `duowallet_${(target ? target.name : userId).replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        this.showToast('Data pengguna diekspor');
+      } catch (e) {
+        this.showToast('Gagal mengekspor data');
+      }
+    },
+
+    // ------------------------------------------------------------------
+    // Admin: Feature toggles
+    // ------------------------------------------------------------------
+    adminSaveFeatures() {
+      const read = id => !!document.getElementById(id)?.checked;
+      const featuresEnabled = {
+        aiCopilot: read('feat-ai'),
+        collabSpace: read('feat-collab'),
+        safeToSpend: read('feat-s2s'),
+        quickChips: read('feat-chips'),
+        exportReport: read('feat-export')
+      };
+      SiteConfig.save({ featuresEnabled });
+      this.applySiteConfig();
+      this.showToast('Pengaturan fitur tersimpan');
+      Router.navigate('S46');
     },
 
     exportAdminPdf() {
@@ -908,6 +1486,10 @@
         this.showToast('Silakan login terlebih dahulu untuk mengakses DuoAI');
         return;
       }
+      if (window.SiteConfig && !SiteConfig.isEnabled('aiCopilot')) {
+        this.showToast('Fitur DuoAI sedang dinonaktifkan oleh administrator');
+        return;
+      }
       DuoState.isAiOpen = !DuoState.isAiOpen;
       if (DuoState.isAiOpen) this.openAiChat();
       else this.closeAiChat();
@@ -917,6 +1499,10 @@
       const activeUser = window.DuoAuth ? DuoAuth.getCurrentUser() : null;
       if (!activeUser) {
         this.showToast('Silakan login terlebih dahulu untuk mengakses DuoAI');
+        return;
+      }
+      if (window.SiteConfig && !SiteConfig.isEnabled('aiCopilot')) {
+        this.showToast('Fitur DuoAI sedang dinonaktifkan oleh administrator');
         return;
       }
       DuoState.isAiOpen = true;
@@ -987,6 +1573,10 @@
         const dataUrl = e.target.result;
         if (!DuoState.data.currentUser) DuoState.data.currentUser = {};
         DuoState.data.currentUser.avatarUrl = dataUrl;
+        if (window.DuoAuth && DuoState.data.currentUser.id) {
+          DuoAuth.updateUser(DuoState.data.currentUser.id, { avatarUrl: dataUrl });
+        }
+        DuoState.persist();
         this.showToast(window.t('photoUpdated') || 'Foto profil berhasil diubah!');
         if (DuoState.activeDialog === 'D24') {
           Router.openDialog('D24');
@@ -1000,6 +1590,10 @@
     removeAvatarPhoto() {
       if (DuoState.data.currentUser) {
         DuoState.data.currentUser.avatarUrl = null;
+        if (window.DuoAuth && DuoState.data.currentUser.id) {
+          DuoAuth.updateUser(DuoState.data.currentUser.id, { avatarUrl: null });
+        }
+        DuoState.persist();
       }
       this.showToast(window.t('photoRemoved') || 'Foto profil dihapus.');
       if (DuoState.activeDialog === 'D24') {
@@ -1012,6 +1606,10 @@
     setAvatarColor(color) {
       if (DuoState.data.currentUser) {
         DuoState.data.currentUser.avatarColor = color;
+        if (window.DuoAuth && DuoState.data.currentUser.id) {
+          DuoAuth.updateUser(DuoState.data.currentUser.id, { avatarColor: color });
+        }
+        DuoState.persist();
       }
       if (DuoState.activeDialog === 'D24') {
         Router.openDialog('D24');
@@ -1045,35 +1643,144 @@
         DuoState.data.currentUser.avatarColor = Security.sanitizeText(selectedColorEl.value, 15);
       }
 
+      // Sinkronkan ke registry akun agar perubahan tidak hilang setelah re-login
+      if (window.DuoAuth && DuoState.data.currentUser.id) {
+        const res = DuoAuth.updateUser(DuoState.data.currentUser.id, {
+          name: newName,
+          email: newEmail || DuoState.data.currentUser.email,
+          phone: newPhone,
+          bio: newBio,
+          avatarColor: DuoState.data.currentUser.avatarColor
+        });
+        if (!res.success) {
+          this.showToast(res.message || 'Gagal menyimpan profil');
+          return;
+        }
+      }
+      DuoState.persist();
+
       Router.closeDialog();
       this.showToast(window.t('profileUpdated') || 'Profil berhasil diperbarui!');
       Router.renderApp();
     },
 
+    changeOwnPassword() {
+      const me = window.DuoAuth ? DuoAuth.getCurrentUser() : null;
+      if (!me) {
+        this.showToast('Silakan login terlebih dahulu');
+        return;
+      }
+      const oldPw = document.getElementById('password-old')?.value || '';
+      const newPw = document.getElementById('password-new')?.value || '';
+      const confirmPw = document.getElementById('password-confirm')?.value || '';
+
+      if (!oldPw || !newPw) {
+        this.showToast('Lengkapi kata sandi lama dan baru');
+        return;
+      }
+      if (newPw !== confirmPw) {
+        this.showToast('Konfirmasi kata sandi tidak cocok');
+        return;
+      }
+      const res = DuoAuth.changePassword(me.id, oldPw, newPw);
+      if (!res.success) {
+        this.showToast(res.message);
+        return;
+      }
+      ['password-old', 'password-new', 'password-confirm'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      });
+      this.showToast('Kata sandi berhasil diubah');
+    },
+
     renderAiMessages() {
       const container = document.getElementById('ai-chat-messages');
       if (!container) return;
+      window.DuoChat.renderMessages(container, DuoState.aiChatHistory);
+    },
 
-      container.innerHTML = (DuoState.aiChatHistory || []).map(msg => {
-        const isBot = msg.role === 'assistant';
-        const formattedText = Security.renderSafeMarkdown(msg.text || '');
+    setAiBusy(busy) {
+      DuoState.isAiBusy = !!busy;
+      ['ai-send-btn', 'desk-ai-send-btn'].forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn) btn.disabled = !!busy;
+      });
+      ['ai-user-input', 'desk-ai-input'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = !!busy;
+      });
+    },
 
-        return `
-          <div class="ai-msg-bubble ${isBot ? 'ai-bubble-bot' : 'ai-bubble-user'}">
-            ${isBot ? '<div class="ai-bubble-avatar"><span class="material-symbols-rounded">auto_awesome</span></div>' : ''}
-            <div class="ai-msg-content">
-              <div class="ai-bubble-text">${formattedText}</div>
-              <span class="ai-msg-time">${Security.escapeHtml(msg.time || '')}</span>
-            </div>
-          </div>
-        `;
-      }).join('');
-      container.scrollTop = container.scrollHeight;
+    autoResizeAiInput(el) {
+      if (!el) return;
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight, 116) + 'px';
+    },
+
+    handleAiInputKeydown(event, submitFn) {
+      if (event.key !== 'Enter') return;
+      if (event.shiftKey) return; // Shift+Enter = baris baru
+      event.preventDefault();
+      const fn = submitFn || (() => this.handleAiSubmit());
+      fn();
+    },
+
+    clearAiChat() {
+      if (!DuoState.aiChatHistory || DuoState.aiChatHistory.length === 0) {
+        this.showToast('Riwayat obrolan sudah kosong');
+        return;
+      }
+      if (!confirm('Hapus seluruh riwayat obrolan dengan DuoAI?')) return;
+      DuoState.aiChatHistory = [];
+      this.initAiWelcomeMessage();
+      this.renderAiMessages();
+      if (window.DesktopShell && DesktopShell.renderAiMessages) DesktopShell.renderAiMessages();
+      this.showToast('Riwayat obrolan dihapus');
+    },
+
+    regenerateAiAnswer() {
+      if (DuoState.isAiBusy) return;
+      const history = DuoState.aiChatHistory || [];
+      let lastUserIdx = -1;
+      for (let i = history.length - 1; i >= 0; i--) {
+        if (history[i].role === 'user') { lastUserIdx = i; break; }
+      }
+      if (lastUserIdx === -1) {
+        this.showToast('Belum ada pertanyaan untuk diulang');
+        return;
+      }
+      const query = String(history[lastUserIdx].text || '');
+      // Buang semua pesan setelah pertanyaan terakhir, lalu ulangi lewat alur submit bersama
+      DuoState.aiChatHistory = history.slice(0, lastUserIdx + 1);
+      this.renderAiMessages();
+      if (window.DesktopShell && DesktopShell.renderAiMessages) DesktopShell.renderAiMessages();
+      window.DuoChat.submit(query, null, { skipUserPush: true });
+    },
+
+    resetChatUi() {
+      DuoState.isAiOpen = false;
+      DuoState.isAiBusy = false;
+      const drawer = document.getElementById('ai-chat-drawer');
+      const backdrop = document.getElementById('ai-chat-backdrop');
+      const fab = document.getElementById('ai-fab-btn');
+      if (drawer) drawer.classList.remove('open');
+      if (backdrop) backdrop.classList.remove('open');
+      if (fab) fab.classList.remove('active');
+      if (window.DesktopShell && DesktopShell.setAiPanelVisibility) DesktopShell.setAiPanelVisibility(false);
     },
 
     renderAiQuickChips() {
       const chipsEl = document.getElementById('ai-quick-chips');
       if (!chipsEl) return;
+
+      const chipsEnabled = window.SiteConfig ? SiteConfig.isEnabled('quickChips') : true;
+      const wrapper = chipsEl.closest('.ai-quick-prompts-wrapper');
+      if (wrapper) wrapper.classList.toggle('feature-hidden', !chipsEnabled);
+      if (!chipsEnabled) {
+        chipsEl.innerHTML = '';
+        return;
+      }
 
       const lang = DuoState.lang || 'id';
       let chips;
@@ -1116,33 +1823,125 @@
     handleAiSubmit() {
       const input = document.getElementById('ai-user-input');
       if (!input) return;
-      const text = input.value.trim();
-      if (!text) return;
+      window.DuoChat.submit(input.value, input);
+    },
 
-      const now = new Date();
-      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    // ======================================================================
+    // Module 17: Unggah gambar (vision) — preview, validasi, & kirim ke /rag/vision
+    // ======================================================================
+    _attachments: { mobile: null, desktop: null },
+    _lfTraces: [],
 
-      DuoState.aiChatHistory.push({ role: 'user', text, time: timeStr });
-      input.value = '';
-      this.renderAiMessages();
+    /** Pilih berkas gambar dari input file lalu tampilkan preview. */
+    handleImagePick(fileInput, variant) {
+      const file = fileInput && fileInput.files && fileInput.files[0];
+      if (!file) return;
+      const v = variant || 'mobile';
+      const isImage = /^image\/(png|jpe?g|webp|gif)$/i.test(file.type || '');
+      if (!isImage) {
+        this.showToast('Format gambar harus PNG, JPG, WEBP, atau GIF');
+        fileInput.value = '';
+        return;
+      }
+      const maxMb = 10;
+      if (file.size > maxMb * 1024 * 1024) {
+        this.showToast(`Ukuran gambar maksimal ${maxMb} MB`);
+        fileInput.value = '';
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        this.setAiAttachment(reader.result, { name: file.name, size: file.size, type: file.type }, v);
+      };
+      reader.onerror = () => this.showToast('Gagal membaca berkas gambar');
+      reader.readAsDataURL(file);
+    },
 
-      // Add temporary loading indicator
-      const loadingTimeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-      const loadingMsg = { role: 'assistant', text: '...', time: loadingTimeStr, isLoading: true };
-      DuoState.aiChatHistory.push(loadingMsg);
-      this.renderAiMessages();
+    setAiAttachment(dataUrl, meta, variant) {
+      const v = variant || 'mobile';
+      this._attachments[v] = { dataUrl: dataUrl, name: (meta && meta.name) || 'gambar', type: (meta && meta.type) || 'image/png' };
+      if (window.DuoChat) DuoChat._pendingImage = this._attachments[v];
+      this.renderAiAttachment(v);
+    },
 
-      this.generateAiResponse(text).then(botReply => {
-        const idx = DuoState.aiChatHistory.indexOf(loadingMsg);
-        if (idx !== -1) DuoState.aiChatHistory.splice(idx, 1);
-        DuoState.aiChatHistory.push({ role: 'assistant', text: botReply, time: loadingTimeStr });
-        this.renderAiMessages();
-      }).catch(() => {
-        const idx = DuoState.aiChatHistory.indexOf(loadingMsg);
-        if (idx !== -1) DuoState.aiChatHistory.splice(idx, 1);
-        DuoState.aiChatHistory.push({ role: 'assistant', text: 'Maaf, terjadi kendala saat memproses jawaban.', time: loadingTimeStr });
-        this.renderAiMessages();
+    clearAiAttachment(variant) {
+      const v = variant || 'mobile';
+      this._attachments[v] = null;
+      if (window.DuoChat) DuoChat._pendingImage = null;
+      this.renderAiAttachment(v);
+      ['ai-image-input', 'desk-ai-image-input'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
       });
+    },
+
+    renderAiAttachment(variant) {
+      const v = variant || 'mobile';
+      const box = document.getElementById(v === 'desktop' ? 'desk-ai-attach-preview' : 'ai-attach-preview');
+      if (!box) return;
+      const att = this._attachments[v];
+      if (!att) {
+        box.innerHTML = '';
+        box.style.display = 'none';
+        return;
+      }
+      box.style.display = 'flex';
+      box.innerHTML = `
+        <div class="ai-attach-thumb">
+          <img src="${Security.escapeHtml(att.dataUrl)}" alt="Preview gambar" />
+          <button type="button" class="ai-attach-remove" onclick="UI.clearAiAttachment('${v}')" aria-label="Hapus gambar">
+            <span class="material-symbols-rounded">close</span>
+          </button>
+          <span class="ai-attach-name">${Security.escapeHtml(att.name)}</span>
+        </div>`;
+    },
+
+    /** Kirim gambar + pertanyaan ke layanan RAG /vision (model multimodal Ollama). */
+    async generateVisionResponse(question, dataUrl) {
+      this._lastChatMeta = { sources: [], engine: 'vision' };
+      const endpoint = (localStorage.getItem('duoai_endpoint') || '').replace(/\/+$/, '');
+      const ragBase = (endpoint && !endpoint.includes('localhost:11434')) ? `${endpoint}/rag` : '/rag';
+      const q = String(question || '').trim() || 'Jelaskan isi gambar ini secara rinci.';
+      try {
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 300000);
+        const res = await fetch(`${ragBase}/vision`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query: q, image: dataUrl }),
+          signal: ctrl.signal
+        });
+        clearTimeout(tid);
+        const data = await res.json().catch(() => ({}));
+        if (res.ok && data.answer) {
+          this._lastChatMeta = { sources: [], engine: data.engine || 'vision', traceId: data.trace_id || null };
+          const modelNote = data.model ? `\n\n_model: ${data.model}_` : '';
+          return String(data.answer) + modelNote;
+        }
+        if (data.hint) {
+          return `Fitur baca gambar belum siap di server.\n\n${data.hint}`;
+        }
+        return 'Maaf, saya belum bisa membaca gambar tersebut. Coba lagi dengan gambar lain atau tanyakan lewat teks.';
+      } catch (e) {
+        return 'Maaf, koneksi ke layanan gambar terputus. Periksa koneksi lalu coba lagi.';
+      }
+    },
+
+    /** Kirim feedback 👍/👎 ke /rag/feedback -> Langfuse Score. */
+    sendFeedback(traceId, value) {
+      if (!traceId) {
+        this.showToast('Feedback disimpan lokal (tracing tidak aktif)');
+        return;
+      }
+      const endpoint = (localStorage.getItem('duoai_endpoint') || '').replace(/\/+$/, '');
+      const ragBase = (endpoint && !endpoint.includes('localhost:11434')) ? `${endpoint}/rag` : '/rag';
+      fetch(`${ragBase}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trace_id: traceId, value: value, name: 'user-feedback' })
+      }).then(r => {
+        this.showToast(r.ok ? 'Terima kasih atas penilaiannya!' : 'Feedback tersimpan lokal');
+      }).catch(() => this.showToast('Feedback tersimpan lokal'));
     },
 
     saveSafetyBuffer() {
@@ -1154,6 +1953,7 @@
         return;
       }
       DuoState.data.safetyBuffer = clean;
+      DuoState.persist();
       Router.closeOverlay();
       this.showToast(DuoState.lang === 'id' ? `Safety buffer diperbarui: ${formatMoney(clean)}` : `Safety buffer updated: ${formatMoney(clean)}`);
       Router.renderApp();
@@ -1263,6 +2063,7 @@
           type: 'shared_rina',
           owesText: `Dimas owes Rina ${formatMoney(Math.round(absAmt / 2))}`
         });
+        DuoState.persist();
         this.showToast('Shared with Dimas (50/50)');
         Router.closeOverlay();
         Router.renderApp();
@@ -1273,6 +2074,7 @@
       DuoState.data.suggestedToShare = DuoState.data.suggestedToShare.filter(s => s.id !== sugId);
       const el = document.getElementById('sug-' + sugId);
       if (el) el.remove();
+      DuoState.persist();
       this.showToast('Marked as private');
     },
 
@@ -1345,6 +2147,7 @@
       });
       const w = DuoState.data.wallets.find(wallet => wallet.id === 'w_bca');
       if (w) w.balance -= cleanAmt;
+      DuoState.persist();
 
       Router.closeOverlay();
       this.showToast('Added ' + merch);
@@ -1354,6 +2157,7 @@
     deleteBudget(budgetId) {
       DuoState.data.budgets.personal = DuoState.data.budgets.personal.filter(b => b.id !== budgetId);
       DuoState.data.budgets.collab = DuoState.data.budgets.collab.filter(b => b.id !== budgetId);
+      DuoState.persist();
       Router.closeDialog();
       this.showToast('Budget deleted');
       Router.navigate('S19');
@@ -1362,6 +2166,7 @@
     deleteGoal(goalId) {
       DuoState.data.goals.personal = DuoState.data.goals.personal.filter(g => g.id !== goalId);
       DuoState.data.goals.collab = DuoState.data.goals.collab.filter(g => g.id !== goalId);
+      DuoState.persist();
       Router.closeDialog();
       this.showToast('Goal deleted');
       Router.navigate('S22');
@@ -1370,6 +2175,7 @@
     unlinkPartner() {
       DuoState.data.collabSpace.partnerJoined = false;
       DuoState.data.collabSpace.active = false;
+      DuoState.persist();
       Router.closeDialog();
       this.showToast('Partner unlinked');
       Router.navigate('S12');
@@ -1377,6 +2183,7 @@
 
     clearAuditLog() {
       DuoState.data.activityLogs = [];
+      DuoState.persist();
       Router.closeDialog();
       this.showToast('Audit trail cleared');
       Router.renderApp();
@@ -1390,6 +2197,7 @@
         const w = DuoState.data.wallets.find(wallet => wallet.id === (bill.wallet || 'w_bca'));
         if (w) w.balance -= bill.amount;
       }
+      DuoState.persist();
       Router.closeDialog();
       this.showToast('Bill marked as paid');
       Router.renderApp();
@@ -1401,6 +2209,7 @@
         tx.shared = false;
         tx.dimasOwes = 0;
       }
+      DuoState.persist();
       Router.closeDialog();
       this.showToast('Transaction is now private');
       Router.renderApp();
@@ -1408,6 +2217,7 @@
 
     deleteWallet(walletId) {
       DuoState.data.wallets = DuoState.data.wallets.filter(w => w.id !== walletId);
+      DuoState.persist();
       Router.closeDialog();
       this.showToast('Wallet deleted');
       Router.navigate('S34');
@@ -1416,6 +2226,7 @@
     updateDefaultSplit() {
       const select = document.getElementById('default-split-select');
       if (select) DuoState.data.collabSpace.defaultSplit = select.value;
+      DuoState.persist();
       Router.closeDialog();
       this.showToast('Default split updated');
       Router.renderApp();
@@ -1434,6 +2245,7 @@
         spent: 0,
         icon: 'pie_chart'
       });
+      DuoState.persist();
       this.showToast('Budget created');
       Router.navigate('S19');
     },
@@ -1456,6 +2268,7 @@
         monthlyNeeded: Math.round(target / 6),
         icon: 'flag'
       });
+      DuoState.persist();
       this.showToast('Goal saved');
       Router.navigate('S22');
     },
@@ -1479,6 +2292,7 @@
         scope,
         icon: type === 'Cash' ? 'payments' : (type === 'E-wallet' ? 'account_balance_wallet' : 'account_balance')
       });
+      DuoState.persist();
       this.showToast('Wallet created');
       Router.navigate('S34');
     },
@@ -1526,13 +2340,17 @@
         const merchant = params.merchant || 'Belanja Bersama';
         const category = params.category || 'Food & Drinks';
         const dimasOwes = Number(params.dimas_owes) || Math.round(amt / 2);
+        const collabWallet = DuoState.data.wallets.find(w => w.id === (params.wallet_id || 'w_bca'))
+          || DuoState.data.wallets.find(w => w.scope === 'personal')
+          || null;
+        if (collabWallet && collabWallet.balance >= amt) collabWallet.balance -= amt;
 
         DuoState.data.transactions.unshift({
           id: 'tx_' + Date.now(),
           merchant: merchant,
           category: category,
           amount: -amt,
-          walletId: 'w_bca',
+          walletId: collabWallet ? collabWallet.id : 'w_bca',
           date: 'Today',
           shared: true,
           split: params.split_ratio || '50/50',
@@ -1577,6 +2395,7 @@
 
 
     async generateAiResponse(userQuery) {
+      this._lastChatMeta = { sources: [], engine: '' };
       const q = userQuery.toLowerCase();
       const lang = DuoState.lang || 'id';
       const isId = lang === 'id';
@@ -1653,6 +2472,11 @@
               }
             } else {
               if (rData.context) ragContext = String(rData.context);
+            }
+            if (ragContext && Array.isArray(rData.sources)) {
+              this._lastChatMeta = { sources: rData.sources, engine: rData.engine || 'opensearch', traceId: rData.trace_id || null };
+            } else if (rData.trace_id) {
+              this._lastChatMeta.traceId = rData.trace_id;
             }
           }
         } catch (e) { /* RAG offline / bukan same-origin: abaikan */ }
@@ -1783,7 +2607,7 @@ ATURAN PRIVASI & ISOLASI DATA (SANGAT KETAT):
                 }
               }
               if (this.executeAiAction(act)) {
-                if (window.Router && Router.current) Router.navigate(Router.current);
+                if (window.Router) Router.renderApp();
                 return act.user_feedback || 'Transaksi berhasil dicatat ke DuoWallet!';
               }
             } catch (err) {}
@@ -1849,7 +2673,7 @@ ATURAN PRIVASI & ISOLASI DATA (SANGAT KETAT):
             user_feedback: `Transaksi patungan ${merchantName} sebesar ${formatMoney(parsedAmount)} berhasil dicatat (split 50:50 dengan Dimas).`
           };
           if (this.executeAiAction(collabAct)) {
-            if (window.Router && Router.current) Router.navigate(Router.current);
+            if (window.Router) Router.renderApp();
             return collabAct.user_feedback;
           }
         } else {
@@ -1872,7 +2696,7 @@ ATURAN PRIVASI & ISOLASI DATA (SANGAT KETAT):
             user_feedback: `Transaksi ${merchantName} senilai ${formatMoney(parsedAmount)} berhasil dicatat ke ${targetWallet === 'w_gopay' ? 'GoPay' : targetWallet === 'w_bca' ? 'BCA' : 'Cash'}!`
           };
           if (this.executeAiAction(txAct)) {
-            if (window.Router && Router.current) Router.navigate(Router.current);
+            if (window.Router) Router.renderApp();
             return txAct.user_feedback;
           }
         }
@@ -1890,7 +2714,7 @@ ATURAN PRIVASI & ISOLASI DATA (SANGAT KETAT):
           user_feedback: `Pemasukan sebesar ${formatMoney(parsedAmount)} berhasil ditambahkan ke saldo!`
         };
         if (this.executeAiAction(incAct)) {
-          if (window.Router && Router.current) Router.navigate(Router.current);
+          if (window.Router) Router.renderApp();
           return incAct.user_feedback;
         }
       }
@@ -1982,8 +2806,22 @@ ATURAN PRIVASI & ISOLASI DATA (SANGAT KETAT):
       window.UI.applyViewMode();
     }
     if (window.UI) {
+      window.UI.applySiteConfig();
       window.UI.applyLanguage();
     }
+
+    // Chat input UX: auto-resize + Enter kirim / Shift+Enter baris baru
+    const wireChatInput = (id, submitFn) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('input', () => window.UI.autoResizeAiInput(el));
+      el.addEventListener('keydown', (e) => window.UI.handleAiInputKeydown(e, submitFn));
+      window.UI.autoResizeAiInput(el);
+    };
+    wireChatInput('ai-user-input', () => window.UI.handleAiSubmit());
+    wireChatInput('desk-ai-input', () => {
+      if (window.DesktopShell && DesktopShell.handleAiSubmit) DesktopShell.handleAiSubmit();
+    });
 
     // Keyboard ESC listener for modals, overlays, and AI panel
     window.addEventListener('keydown', (e) => {

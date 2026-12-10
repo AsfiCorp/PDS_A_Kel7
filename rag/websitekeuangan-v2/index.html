@@ -26,6 +26,9 @@
     </header>
 
     <main class="prototype-frame" id="prototype-frame" aria-label="DuoWallet App Frame">
+      <!-- Global Announcement Banner (dikelola Super Admin) -->
+      <div id="app-announcement" class="app-announcement" style="display:none;" role="status"></div>
+
       <!-- Screen Viewport -->
       <div id="screen-container" class="screen-container"></div>
 
@@ -101,9 +104,17 @@
               </div>
             </div>
           </div>
-          <button class="icon-btn ai-close-btn" onclick="UI.closeAiChat()" aria-label="Tutup Chat AI">
-            <span class="material-symbols-rounded">close</span>
-          </button>
+          <div class="ai-header-actions">
+            <button type="button" class="icon-btn" onclick="UI.regenerateAiAnswer()" title="Ulangi jawaban terakhir" aria-label="Ulangi jawaban terakhir">
+              <span class="material-symbols-rounded">refresh</span>
+            </button>
+            <button type="button" class="icon-btn" onclick="UI.clearAiChat()" title="Hapus riwayat obrolan" aria-label="Hapus riwayat obrolan">
+              <span class="material-symbols-rounded">delete_sweep</span>
+            </button>
+            <button class="icon-btn ai-close-btn" onclick="UI.closeAiChat()" aria-label="Tutup Chat AI">
+              <span class="material-symbols-rounded">close</span>
+            </button>
+          </div>
         </div>
 
         <!-- Mode Cakupan Pengetahuan Switch & Mesin AI Toggle (Mobile) -->
@@ -131,9 +142,16 @@
           <div class="ai-chips-scroll" id="ai-quick-chips"></div>
         </div>
 
+        <div id="ai-attach-preview" class="ai-attach-preview" style="display:none;"></div>
         <form class="ai-input-form" onsubmit="event.preventDefault(); UI.handleAiSubmit();">
-          <input type="text" id="ai-user-input" class="ai-input" placeholder="Tanya tentang keuanganmu..." autocomplete="off" />
-          <button type="submit" class="ai-send-btn" aria-label="Kirim">
+          <input type="file" id="ai-image-input" accept="image/png,image/jpeg,image/webp,image/gif"
+                 onchange="UI.handleImagePick(this, 'mobile')" style="display:none;" />
+          <button type="button" class="ai-attach-btn" onclick="document.getElementById('ai-image-input').click()"
+                  aria-label="Lampirkan gambar" title="Lampirkan gambar">
+            <span class="material-symbols-rounded">attach_file</span>
+          </button>
+          <textarea id="ai-user-input" class="ai-input" rows="1" placeholder="Tanya tentang keuanganmu..."></textarea>
+          <button type="submit" class="ai-send-btn" id="ai-send-btn" aria-label="Kirim">
             <span class="material-symbols-rounded">arrow_upward</span>
           </button>
         </form>
@@ -158,6 +176,8 @@
 
       <!-- Desktop Main Viewport -->
       <div class="desktop-main-wrapper">
+        <!-- Announcement Banner (Desktop) -->
+        <div id="desktop-announcement" class="app-announcement" style="display:none;position:relative;" role="status"></div>
         <header id="desktop-header-container" class="desktop-header" aria-label="Desktop Top Header"></header>
         <main id="desktop-content-container" class="desktop-content-area" aria-label="Desktop Content"></main>
       </div>
@@ -172,7 +192,11 @@
               <span class="text-xs text-secondary block">Financial Assistant</span>
             </div>
           </div>
-          <button type="button" class="icon-btn" onclick="DesktopShell.toggleAi()"><span class="material-symbols-rounded">close</span></button>
+          <div class="flex items-center gap-2">
+            <button type="button" class="icon-btn" onclick="UI.regenerateAiAnswer()" title="Ulangi jawaban terakhir"><span class="material-symbols-rounded">refresh</span></button>
+            <button type="button" class="icon-btn" onclick="UI.clearAiChat()" title="Hapus riwayat obrolan"><span class="material-symbols-rounded">delete_sweep</span></button>
+            <button type="button" class="icon-btn" onclick="DesktopShell.toggleAi()"><span class="material-symbols-rounded">close</span></button>
+          </div>
         </div>
         <!-- Mode Cakupan Pengetahuan Switch & Mesin AI Toggle (Desktop) -->
         <div class="desk-ai-mode-bar" style="padding: 6px 14px; background: rgba(99,102,241,0.06); border-bottom: 1px solid var(--border-light, #e2e8f0); display: flex; align-items: center; justify-content: space-between; font-size: 11px; gap: 8px;">
@@ -195,9 +219,16 @@
         <div class="desk-ai-prompts-bar">
           <div id="desk-ai-quick-chips" class="desk-ai-chips-flex"></div>
         </div>
+        <div id="desk-ai-attach-preview" class="ai-attach-preview" style="display:none;"></div>
         <form class="desk-ai-input-form" onsubmit="event.preventDefault(); DesktopShell.handleAiSubmit();">
-          <input type="text" id="desk-ai-input" class="desk-ai-input" placeholder="Tanya tentang keuanganmu..." autocomplete="off" />
-          <button type="submit" class="ai-send-btn" aria-label="Kirim"><span class="material-symbols-rounded">arrow_upward</span></button>
+          <input type="file" id="desk-ai-image-input" accept="image/png,image/jpeg,image/webp,image/gif"
+                 onchange="UI.handleImagePick(this, 'desktop')" style="display:none;" />
+          <button type="button" class="ai-attach-btn" onclick="document.getElementById('desk-ai-image-input').click()"
+                  aria-label="Lampirkan gambar" title="Lampirkan gambar">
+            <span class="material-symbols-rounded">attach_file</span>
+          </button>
+          <textarea id="desk-ai-input" class="desk-ai-input" rows="1" placeholder="Tanya tentang keuanganmu..."></textarea>
+          <button type="submit" class="ai-send-btn" id="desk-ai-send-btn" aria-label="Kirim"><span class="material-symbols-rounded">arrow_upward</span></button>
         </form>
       </aside>
     </div>

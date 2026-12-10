@@ -49,7 +49,7 @@ Screens.renderS12 = function() {
           </button>
         </div>
         <h1 class="balance-val">${DuoState.maskAmounts ? 'Rp ••••••••' : formatMoney(pBalance)}</h1>
-        <div class="safe-spend-pill" onclick="Router.navigate('S43')">
+        <div class="safe-spend-pill ${(window.SiteConfig && !SiteConfig.isEnabled('safeToSpend')) ? 'feature-hidden' : ''}" onclick="Router.navigate('S43')">
           <span class="material-symbols-rounded text-teal">verified</span>
           <span>${window.t ? window.t('safeToSpend') : 'Safe to spend'}: <strong>${DuoState.maskAmounts ? '••••' : formatMoney(DuoState.getSafeToSpendDaily())}</strong>${window.t ? window.t('perDay') : '/day'}</span>
           <span class="material-symbols-rounded icon-chevron">chevron_right</span>
