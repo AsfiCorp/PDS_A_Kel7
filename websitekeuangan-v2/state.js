@@ -644,6 +644,61 @@ const Security = {
 window.Security = Security;
 
 // ============================================================================
+// DuoStateApi — sinkronisasi state ke backend SQLite (route /rag/* via nginx)
+// Semua kegagalan jaringan ditelan; localStorage tetap jadi fallback.
+// ============================================================================
+window.DuoStateApi = {
+  request(path, options) {
+    if (typeof fetch !== 'function') return Promise.resolve({ ok: false, status: 0, data: null });
+    const opts = Object.assign({}, options || {});
+    opts.headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+    return Promise.resolve()
+      .then(() => fetch('/rag' + path, opts))
+      .then(res => {
+        const status = (res && typeof res.status === 'number') ? res.status : 0;
+        const ok = !!(res && res.ok);
+        const parser = (res && typeof res.json === 'function') ? res.json() : Promise.resolve({});
+        return Promise.resolve(parser).catch(() => ({})).then(data => ({ ok, status, data: data || {} }));
+      })
+      .catch(() => ({ ok: false, status: 0, data: null }));
+  },
+  getState(userId) {
+    return this.request('/state/' + encodeURIComponent(userId)).then(res => {
+      const exists = !!(res.ok && res.data && res.data.data);
+      return {
+        exists,
+        status: res.status,
+        data: exists ? res.data.data : null,
+        updated_at: res.data && res.data.updated_at
+      };
+    });
+  },
+  putState(userId, data) {
+    return this.request('/state/' + encodeURIComponent(userId), {
+      method: 'PUT',
+      body: JSON.stringify({ data })
+    });
+  },
+  deleteState(userId) {
+    return this.request('/state/' + encodeURIComponent(userId), { method: 'DELETE' });
+  },
+  getUsers() {
+    return this.request('/users').then(res =>
+      (res.ok && res.data && Array.isArray(res.data.users)) ? res.data.users : null);
+  },
+  putUsers(users) {
+    return this.request('/users', { method: 'PUT', body: JSON.stringify({ users }) });
+  },
+  getConfig() {
+    return this.request('/site-config').then(res =>
+      (res.ok && res.data && res.data.value && typeof res.data.value === 'object') ? res.data.value : null);
+  },
+  putConfig(value) {
+    return this.request('/site-config', { method: 'PUT', body: JSON.stringify({ value }) });
+  }
+};
+
+// ============================================================================
 // SiteConfig — single source of truth untuk branding & fitur (global, lintas user)
 // ============================================================================
 const SITE_CONFIG_KEY = 'duowallet_site_config';
@@ -708,7 +763,29 @@ window.SiteConfig = {
     if (window.DuoState && window.DuoState.data) {
       window.DuoState.data.siteConfig = next;
     }
+    if (window.DuoStateApi) window.DuoStateApi.putConfig(next);
     return next;
+  },
+
+  /** Hidrasi SiteConfig dari backend SQLite; fallback localStorage bila gagal. */
+  hydrateFromServer() {
+    if (!window.DuoStateApi) return Promise.resolve(null);
+    const api = window.DuoStateApi;
+    return api.getConfig().then(value => {
+      if (value) {
+        const merged = this.merge(SITE_CONFIG_DEFAULT, value);
+        try {
+          localStorage.setItem(SITE_CONFIG_KEY, JSON.stringify(merged));
+        } catch (e) {}
+        if (window.DuoState && window.DuoState.data) {
+          window.DuoState.data.siteConfig = merged;
+        }
+        return merged;
+      }
+      // Server belum punya config -> seed dengan nilai lokal/default
+      api.putConfig(this.get());
+      return null;
+    }).catch(() => null);
   },
 
   reset() {
@@ -719,6 +796,7 @@ window.SiteConfig = {
     if (window.DuoState && window.DuoState.data) {
       window.DuoState.data.siteConfig = def;
     }
+    if (window.DuoStateApi) window.DuoStateApi.putConfig(def);
     return def;
   },
 
@@ -811,6 +889,25 @@ window.DuoAuth = {
   },
   saveUsers(users) {
     localStorage.setItem('duowallet_users', JSON.stringify(users));
+    if (window.DuoStateApi) window.DuoStateApi.putUsers(users);
+  },
+
+  /** Hidrasi daftar user dari backend SQLite; seed DEFAULT_USERS bila DB kosong. */
+  hydrateFromServer() {
+    if (!window.DuoStateApi) return Promise.resolve(null);
+    const api = window.DuoStateApi;
+    return api.getUsers().then(users => {
+      if (users && users.length) {
+        try {
+          localStorage.setItem('duowallet_users', JSON.stringify(users));
+        } catch (e) {}
+        return users;
+      }
+      if (users && users.length === 0) {
+        api.putUsers(this.getUsers());
+      }
+      return null;
+    }).catch(() => null);
   },
 
   ROLE_LABELS: {
@@ -929,6 +1026,7 @@ window.DuoAuth = {
     try {
       localStorage.removeItem('duowallet_v2_data_' + userId);
     } catch (e) {}
+    if (window.DuoStateApi) window.DuoStateApi.deleteState(userId);
     return { success: true };
   },
 
@@ -1087,11 +1185,15 @@ window.DuoState = {
   viewMode: "mobile",
   isAiOpen: false,
   aiChatHistory: [],
-  
+  _serverHydrated: false,
+  _saveTimer: null,
+  _saveRetries: 0,
+
     initPersistence() {
+    let sessionUser = null;
+    this._serverHydrated = false;
     try {
       // 1. Sync active session user if logged in
-      let sessionUser = null;
       if (window.DuoAuth) {
         sessionUser = DuoAuth.getCurrentUser();
       }
@@ -1135,6 +1237,127 @@ window.DuoState = {
     } catch (e) {
       console.warn('Persistence init skipped', e);
     }
+    // 5. Hidrasi asinkron dari backend SQLite; fallback localStorage tetap jalan
+    try {
+      this.hydrateFromServer(sessionUser);
+      if (window.DuoAuth && DuoAuth.hydrateFromServer) DuoAuth.hydrateFromServer();
+      if (window.SiteConfig && SiteConfig.hydrateFromServer) SiteConfig.hydrateFromServer();
+    } catch (e) {
+      this._serverHydrated = true;
+    }
+  },
+
+  serverUserId() {
+    const user = (window.DuoAuth && DuoAuth.getCurrentUser()) || (this.data && this.data.currentUser);
+    return (user && user.id) ? user.id : 'guest';
+  },
+
+  storageKeyFor(userId) {
+    return `duowallet_v2_data_${userId || 'guest'}`;
+  },
+
+  hydrateFromServer(sessionUser) {
+    if (!window.DuoStateApi) {
+      this._serverHydrated = true;
+      return Promise.resolve();
+    }
+    const api = window.DuoStateApi;
+    const userId = (sessionUser && sessionUser.id) ? sessionUser.id : 'guest';
+    const localKey = this.storageKeyFor(userId);
+    return api.getState(userId).then(res => {
+      if (res.exists && res.data && res.data.wallets && res.data.transactions) {
+        const serverData = res.data;
+        if (sessionUser) serverData.currentUser = sessionUser;
+        this.data = serverData;
+        try {
+          localStorage.setItem(localKey, JSON.stringify(serverData));
+        } catch (e) {}
+        if (window.SiteConfig) this.data.siteConfig = SiteConfig.get();
+        this._serverHydrated = true;
+        try {
+          if (window.Router && typeof Router.renderApp === 'function') Router.renderApp();
+        } catch (e) {}
+        return;
+      }
+      if (res.status === 404) {
+        // Migrasi one-time: data lokal (bila ada) dikirim ke server
+        let localData = null;
+        try {
+          localData = JSON.parse(localStorage.getItem(localKey) || 'null');
+        } catch (e) {}
+        const payload = (localData && localData.wallets && localData.transactions) ? localData : this.data;
+        this._serverHydrated = true;
+        if (payload) api.putState(userId, payload);
+        return;
+      }
+      this._serverHydrated = true;
+    }).catch(() => {
+      this._serverHydrated = true;
+    });
+  },
+
+  scheduleServerSave() {
+    try {
+      if (!window.DuoStateApi) return;
+      if (this._saveTimer) clearTimeout(this._saveTimer);
+      this._saveTimer = setTimeout(() => {
+        this._saveTimer = null;
+        if (!this._serverHydrated) {
+          this._saveRetries = (this._saveRetries || 0) + 1;
+          if (this._saveRetries < 40) {
+            this.scheduleServerSave();
+            return;
+          }
+          this._saveRetries = 0;
+          return;
+        }
+        this._saveRetries = 0;
+        this.pushServerState();
+      }, 500);
+    } catch (e) {}
+  },
+
+  pushServerState() {
+    if (!window.DuoStateApi) return;
+    const userId = this.serverUserId();
+    window.DuoStateApi.putState(userId, this.data).then(res => {
+      if (!res.ok) console.warn('State server sync skipped', res.status);
+    });
+  },
+
+  /** Baca ulang state user dari SQLite (otoritatif) sebelum chat; flush save tertunda dulu.
+   *  Mengembalikan Promise<boolean> true bila data server valid dipakai. */
+  refreshFromServer() {
+    if (!window.DuoStateApi) return Promise.resolve(false);
+    const api = window.DuoStateApi;
+    const userId = this.serverUserId();
+    const hasPendingSave = !!this._saveTimer;
+    if (hasPendingSave) {
+      clearTimeout(this._saveTimer);
+      this._saveTimer = null;
+      this._saveRetries = 0;
+    }
+    const pre = (hasPendingSave && this._serverHydrated)
+      ? api.putState(userId, this.data)
+      : Promise.resolve({ ok: true });
+    return Promise.resolve(pre).catch(() => null)
+      .then(() => api.getState(userId))
+      .then(res => {
+        if (res && res.exists && res.data && res.data.wallets && res.data.transactions) {
+          const sessionUser = (window.DuoAuth && DuoAuth.getCurrentUser()) || (this.data && this.data.currentUser);
+          const next = res.data;
+          if (sessionUser) next.currentUser = sessionUser;
+          this.data = next;
+          try {
+            localStorage.setItem(this.storageKeyFor(userId), JSON.stringify(next));
+          } catch (e) {}
+          if (window.SiteConfig) this.data.siteConfig = SiteConfig.get();
+          this._serverHydrated = true;
+          return true;
+        }
+        return false;
+      })
+      .catch(() => false);
   },
 
   createEmptyUserData(user) {
@@ -1183,6 +1406,7 @@ window.DuoState = {
     } catch (e) {
       console.warn('Persist save skipped', e);
     }
+    this.scheduleServerSave();
   },
 
   reset() {
@@ -1191,6 +1415,7 @@ window.DuoState = {
       const user = (window.DuoAuth && DuoAuth.getCurrentUser()) || (this.data && this.data.currentUser);
       if (user) localStorage.removeItem('duowallet_v2_data_' + user.id);
     } catch (e) {}
+    this.scheduleServerSave();
   },
   
   getPersonalBalance() {

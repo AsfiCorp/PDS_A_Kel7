@@ -9,7 +9,10 @@ const files = [
   'test_user_crud.js',
   'test_chat_render.js',
   'test_admin_dashboard.js',
-  'test_mode_guard.js'
+  'test_mode_guard.js',
+  'test_state_sync.js',
+  'test_chat_state_fresh.js',
+  'test_kb_ui.js'
 ];
 
 let failed = 0;

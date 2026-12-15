@@ -1,8 +1,12 @@
 // DuoWallet Admin Control Center & Screen S46 (RBAC, Live Customizer, Data Manager)
 window.Screens = window.Screens || {};
 
+window.AdminUserStateCache = window.AdminUserStateCache || {};
+
 function adminReadStoredUser(userId) {
   try {
+    const cached = window.AdminUserStateCache && window.AdminUserStateCache[userId];
+    if (cached) return cached;
     const raw = localStorage.getItem('duowallet_v2_data_' + userId);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
@@ -10,8 +14,7 @@ function adminReadStoredUser(userId) {
   }
 }
 
-function adminUserDataSummary(userId) {
-  const data = adminReadStoredUser(userId);
+function adminSummaryFromData(data) {
   if (!data) return { exists: false, personal: 0, collab: 0, txCount: 0 };
   const wallets = data.wallets || [];
   return {
@@ -20,6 +23,52 @@ function adminUserDataSummary(userId) {
     collab: wallets.filter(w => w.scope === 'collab').reduce((s, w) => s + (w.balance || 0), 0),
     txCount: (data.transactions || []).length
   };
+}
+
+function adminUserDataSummary(userId) {
+  return adminSummaryFromData(adminReadStoredUser(userId));
+}
+
+/** Ambil state user dari backend SQLite (GET /rag/state/<id>); fallback localStorage. */
+function adminFetchStoredUser(userId) {
+  return new Promise(resolve => {
+    const fallback = () => resolve(adminReadStoredUser(userId));
+    if (window.DuoStateApi && typeof window.DuoStateApi.getState === 'function') {
+      window.DuoStateApi.getState(userId).then(res => {
+        if (res && res.exists && res.data) {
+          window.AdminUserStateCache[userId] = res.data;
+          return resolve(res.data);
+        }
+        fallback();
+      }).catch(fallback);
+    } else {
+      fallback();
+    }
+  });
+}
+
+function adminUserRowsHtml(users) {
+  return (users || []).map(u => {
+    const sum = adminUserDataSummary(u.id);
+    return `
+                  <tr>
+                    <td style="font-weight:600;">${Security.escapeHtml(u.name)}<div class="text-xs text-secondary" style="font-weight:400;">${Security.escapeHtml(u.email)}</div></td>
+                    <td>${sum.exists ? '<span class="badge badge-success">Ada</span>' : '<span class="badge badge-neutral">Belum ada</span>'}</td>
+                    <td style="text-align:right;">${sum.exists ? formatMoney(sum.personal) : '—'}</td>
+                    <td style="text-align:right;">${sum.exists ? formatMoney(sum.collab) : '—'}</td>
+                    <td style="text-align:right;">${sum.exists ? sum.txCount : '—'}</td>
+                    <td style="text-align:right;white-space:nowrap;">
+                      <button type="button" class="btn-xs btn-outline" onclick="UI.adminViewUserData('${u.id}')">Lihat</button>
+                      <button type="button" class="btn-xs btn-outline" onclick="UI.adminExportUserData('${u.id}')">Ekspor</button>
+                      <button type="button" class="btn-xs btn-outline" onclick="UI.adminWipeUserTransactions('${u.id}')">Hapus TX</button>
+                      <button type="button" class="btn-xs btn-danger" onclick="UI.adminResetUserData('${u.id}')">Reset</button>
+                    </td>
+                  </tr>`;
+  }).join('');
+}
+
+function adminPreloadUserStates(users) {
+  return Promise.all((users || []).map(u => adminFetchStoredUser(u.id)));
 }
 
 Screens.renderS46 = function () {
@@ -356,6 +405,18 @@ window.renderAdminTab = function (tab, ctx) {
   }
 
   if (tab === 'data' && ctx.isSuper) {
+    // Preload ringkasan state dari backend SQLite lalu refresh tabel (fallback localStorage)
+    if (typeof setTimeout === 'function') {
+      setTimeout(() => {
+        try {
+          const users = (window.DuoAuth ? DuoAuth.getUsers() : ctx.users) || [];
+          adminPreloadUserStates(users).then(() => {
+            const tbody = document.getElementById('admin-users-data-tbody');
+            if (tbody) tbody.innerHTML = adminUserRowsHtml(users);
+          }).catch(() => {});
+        } catch (e) {}
+      }, 0);
+    }
     return `
       <div class="card p-4 mb-4">
         <h4 class="m-0">🗂️ Kelola Data Pengguna</h4>
@@ -374,24 +435,8 @@ window.renderAdminTab = function (tab, ctx) {
                 <th style="text-align:right;">Aksi</th>
               </tr>
             </thead>
-            <tbody>
-              ${ctx.users.map(u => {
-                const sum = adminUserDataSummary(u.id);
-                return `
-                  <tr>
-                    <td style="font-weight:600;">${Security.escapeHtml(u.name)}<div class="text-xs text-secondary" style="font-weight:400;">${Security.escapeHtml(u.email)}</div></td>
-                    <td>${sum.exists ? '<span class="badge badge-success">Ada</span>' : '<span class="badge badge-neutral">Belum ada</span>'}</td>
-                    <td style="text-align:right;">${sum.exists ? formatMoney(sum.personal) : '—'}</td>
-                    <td style="text-align:right;">${sum.exists ? formatMoney(sum.collab) : '—'}</td>
-                    <td style="text-align:right;">${sum.exists ? sum.txCount : '—'}</td>
-                    <td style="text-align:right;white-space:nowrap;">
-                      <button type="button" class="btn-xs btn-outline" onclick="UI.adminViewUserData('${u.id}')">Lihat</button>
-                      <button type="button" class="btn-xs btn-outline" onclick="UI.adminExportUserData('${u.id}')">Ekspor</button>
-                      <button type="button" class="btn-xs btn-outline" onclick="UI.adminWipeUserTransactions('${u.id}')">Hapus TX</button>
-                      <button type="button" class="btn-xs btn-danger" onclick="UI.adminResetUserData('${u.id}')">Reset</button>
-                    </td>
-                  </tr>`;
-              }).join('')}
+            <tbody id="admin-users-data-tbody">
+              ${adminUserRowsHtml(ctx.users)}
             </tbody>
           </table>
         </div>

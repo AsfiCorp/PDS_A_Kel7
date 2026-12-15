@@ -28,7 +28,8 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
       interval: 10s
-      timeout: 5s
+      # 15s: `ollama list` bisa >5s saat CPU sibuk (embedding/inferensi) -> status unhealthy palsu
+      timeout: 15s
       retries: 30
       start_period: 30s
     # UNCOMMENT untuk mengekspos Ollama langsung ke host (opsional):
@@ -49,6 +50,8 @@ services:
       # Screenshot Pak Ilham & Module 14: nala-academic-docs
       OPENSEARCH_INDEX: nala-academic-docs
       OPENSEARCH_BASE_URL: http://opensearch:9200
+      # Evolution v4 #2: DB SQLite state user (di volume ./data)
+      STATE_DB_PATH: /app/data/duowallet.db
       # Module 17: chunking lanjutan (overlap + breadcrumb + blok atomik)
       RAG_MAX_CHUNK: "800"
       RAG_CHUNK_OVERLAP: "160"
@@ -68,12 +71,13 @@ services:
       # Module 13-16: code class VectorStore & KB bind-mount
       - ./rag_engine.py:/app/rag_engine.py:ro
       - ./app:/app/app:ro
-      - ./knowledge-base:/app/knowledge-base:ro
+      - ./knowledge-base:/app/knowledge-base:rw
       - ./.rag_index_cache.json:/app/.rag_index_cache.json
       - ./doc/PANDUAN_PENGGUNA.md:/app/PANDUAN_PENGGUNA.md:ro
       - ./doc/JOBDESK.md:/app/JOBDESK.md:ro
       - ./doc/LAPORAN_STRATEGI_TRAINING_DUOAI.md:/app/LAPORAN_STRATEGI_TRAINING_DUOAI.md:ro
       - ./duoai_training_dataset.jsonl:/app/duoai_training_dataset.jsonl:ro
+      - ./data:/app/data:rw
     depends_on:
       ollama:
         condition: service_started
@@ -119,6 +123,24 @@ services:
       - "5601:5601"
     depends_on:
       - opensearch
+
+  # One-shot: pastikan index pattern "nala-academic-docs*" ada + jadi default
+  # (idempotent, aman untuk fresh deploy maupun deploy yang sudah berjalan).
+  # Jalan sekali lalu Exited (0); lihat log: docker logs duoai-opensearch-dashboards-init
+  opensearch-dashboards-init:
+    profiles: [opensearch]
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.rag
+    image: duoai-rag-rag:latest
+    container_name: duoai-opensearch-dashboards-init
+    command: ["python3", "/scripts/setup_dashboards.py",
+              "--url", "http://opensearch-dashboards:5601", "--wait", "180"]
+    volumes:
+      - ./scripts:/scripts:ro
+    depends_on:
+      - opensearch-dashboards
+    restart: "no"
 
   # ---- Module 17: Langfuse self-host (observability LLM: trace, span, generation) ----
   # Profil terpisah agar RAM VM tidak membengkak saat tidak dipakai:

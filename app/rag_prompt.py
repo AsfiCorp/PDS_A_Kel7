@@ -17,14 +17,24 @@ SYSTEM_PROMPT = (
 )
 
 
-def build_messages(question, context=""):
-    """Susun daftar message ChatML untuk Ollama /api/chat."""
+def build_messages(question, context="", user_context=""):
+    """Susun daftar message ChatML untuk Ollama /api/chat.
+
+    context      : konteks Knowledge Base (hasil retrieval OpenSearch/in-memory).
+    user_context : ringkasan data live user aktif dari SQLite (opsional).
+    """
     q = (question or "").strip()
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     if context:
         messages.append({
             "role": "system",
             "content": "KONTEKS KNOWLEDGE BASE (rujukan utama):\n" + str(context),
+        })
+    if user_context:
+        messages.append({
+            "role": "system",
+            "content": "KONTEKS DATA PENGGUNA (data live aplikasi, pakai angka ini dan jangan mengarang):\n"
+                       + str(user_context),
         })
     messages.append({"role": "user", "content": q})
     return messages

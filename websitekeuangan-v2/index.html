@@ -105,6 +105,9 @@
             </div>
           </div>
           <div class="ai-header-actions">
+            <button type="button" class="icon-btn" id="ai-kb-btn" onclick="UI.openKbManager()" title="Kelola Knowledge Base (.md)" aria-label="Kelola Knowledge Base">
+              <span class="material-symbols-rounded">library_books</span>
+            </button>
             <button type="button" class="icon-btn" onclick="UI.regenerateAiAnswer()" title="Ulangi jawaban terakhir" aria-label="Ulangi jawaban terakhir">
               <span class="material-symbols-rounded">refresh</span>
             </button>
@@ -193,6 +196,7 @@
             </div>
           </div>
           <div class="flex items-center gap-2">
+            <button type="button" class="icon-btn" id="desk-ai-kb-btn" onclick="UI.openKbManager()" title="Kelola Knowledge Base (.md)"><span class="material-symbols-rounded">library_books</span></button>
             <button type="button" class="icon-btn" onclick="UI.regenerateAiAnswer()" title="Ulangi jawaban terakhir"><span class="material-symbols-rounded">refresh</span></button>
             <button type="button" class="icon-btn" onclick="UI.clearAiChat()" title="Hapus riwayat obrolan"><span class="material-symbols-rounded">delete_sweep</span></button>
             <button type="button" class="icon-btn" onclick="DesktopShell.toggleAi()"><span class="material-symbols-rounded">close</span></button>
@@ -231,6 +235,38 @@
           <button type="submit" class="ai-send-btn" id="desk-ai-send-btn" aria-label="Kirim"><span class="material-symbols-rounded">arrow_upward</span></button>
         </form>
       </aside>
+    </div>
+
+    <!-- Knowledge Base Manager Modal (Evolution v4 #3) — bisa dibuka semua akun dari ikon buku di header chat -->
+    <div id="kb-modal" class="kb-modal" style="display:none;" role="dialog" aria-modal="true" aria-label="Kelola Knowledge Base">
+      <div class="kb-modal-box">
+        <div class="kb-modal-head">
+          <div>
+            <strong>📚 Knowledge Base (.md)</strong>
+            <div class="text-xs text-secondary">Dokumen teks markdown untuk RAG — <b>bukan</b> upload gambar (Vision) di kolom chat.</div>
+          </div>
+          <button type="button" class="icon-btn" onclick="UI.closeKbManager()" aria-label="Tutup">
+            <span class="material-symbols-rounded">close</span>
+          </button>
+        </div>
+        <div class="kb-modal-body">
+          <input type="file" id="kb-file-input" accept=".md,text/markdown" onchange="UI.handleKbFilePick(this)" style="display:none;" />
+          <div class="flex gap-2 flex-wrap items-center">
+            <button type="button" class="btn btn-primary btn-xs" onclick="document.getElementById('kb-file-input').click()">
+              <span class="material-symbols-rounded">upload_file</span> Upload &amp; Index (.md)
+            </button>
+            <button type="button" class="btn btn-outline btn-xs" onclick="UI.refreshKbFiles()">
+              <span class="material-symbols-rounded">refresh</span> Muat Ulang Daftar
+            </button>
+          </div>
+          <div id="kb-upload-status" class="text-xs text-secondary" style="margin-top:8px;">Memuat daftar dokumen…</div>
+          <div id="kb-files-list" class="kb-files-list" style="margin-top:10px;"></div>
+          <div class="text-xs text-secondary" style="margin-top:10px;">
+            Catatan: dokumen yang diunggah masuk ke knowledge base global (dipakai semua akun) dan langsung bisa di-retrieve.
+            Hapus dokumen dilakukan dari file <code>knowledge-base/</code> (di luar UI).
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- Logic & Screen Scripts -->

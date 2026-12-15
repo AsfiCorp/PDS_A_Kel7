@@ -1,0 +1,3 @@
+# Skrip shell harus selalu LF (sh tidak menerima CRLF)
+*.sh text eol=lf
+docker/init-ollama.sh text eol=lf

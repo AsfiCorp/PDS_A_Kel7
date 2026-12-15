@@ -2722,6 +2722,47 @@ body.mode-desktop .prototype-frame.desktop-mode .ai-fab-button {
 .admin-preset:hover { border-color: var(--indigo); transform: translateY(-1px); }
 .admin-preset-swatch { width: 12px; height: 12px; border-radius: 50%; }
 
+/* Knowledge Base (.md) upload modal — Evolution v4 #3 */
+.kb-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(15, 23, 42, 0.45);
+}
+.kb-modal-box {
+  width: min(560px, 100%);
+  max-height: 82vh;
+  overflow: auto;
+  background: #ffffff;
+  border-radius: 14px;
+  border: 1px solid var(--color-border, #e2e8f0);
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25);
+  padding: 16px;
+}
+.kb-modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.kb-modal-body { display: flex; flex-direction: column; gap: 4px; }
+.kb-files-list { display: flex; flex-direction: column; gap: 6px; }
+.kb-file-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--color-border, #e2e8f0);
+  border-radius: 8px;
+  background: #f8fafc;
+}
+.kb-file-row strong { flex: 1; }
+
 @media (prefers-reduced-motion: reduce) {
   .ai-msg-bubble,
   .ai-empty-orb,

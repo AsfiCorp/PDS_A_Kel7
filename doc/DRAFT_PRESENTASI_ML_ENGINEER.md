@@ -778,7 +778,9 @@ Tunjukkan tabel:
 - [ ] `curl http://localhost:11434/api/tags` menampilkan `llama3.2:3b`, `nomic-embed-text`, `duoai-copilot`.
 - [ ] `curl http://localhost:9200/_cluster/health` mengembalikan status `green`/`yellow`.
 - [ ] Ingest awal sudah dijalankan: `docker compose exec rag python3 rag_engine.py --ingest-opensearch`.
-- [ ] Dokumen demo `beasiswa-unggulan-nusantara.md` sudah disiapkan, tetapi **belum** di-ingest sampai demo dimulai.
+- [ ] Dokumen demo `doc/beasiswa-unggulan-nusantara.md` sudah disiapkan, tetapi **belum** di-upload/di-ingest sampai demo dimulai.
+  - Upload saat demo: buka **DuoAI Copilot** → ikon **📚** (Knowledge Base) → pilih `doc/beasiswa-unggulan-nusantara.md` → **Upload & Index** (Evolution v4 #3; langsung chunk + embed + index ke OpenSearch & in-memory). Alternatif CLI lama: salin ke `knowledge-base/` lalu `--ingest-opensearch`.
+  - Dokumen berisi 4 section (Ketentuan Umum, Tahapan Pendaftaran, Kewajiban Penerima, Kontak Resmi) → 4 chunk.
 - [ ] Panel DuoAI bisa dibuka dan toggle **Mesin** berfungsi.
 - [ ] Sudah mencoba pertanyaan before/after minimal sekali.
 - [ ] Screenshot/video backup sudah disiapkan.

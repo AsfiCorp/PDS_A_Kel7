@@ -1124,6 +1124,135 @@
     },
 
     // ------------------------------------------------------------------
+    // Knowledge Base (.md) — upload dokumen untuk RAG (Evolution v4 #3)
+    // Bisa dipakai semua akun; dibuka dari ikon buku di header chat DuoAI.
+    // ------------------------------------------------------------------
+    kbEndpoint() {
+      const custom = (localStorage.getItem('duoai_endpoint') || '').replace(/\/+$/, '');
+      return (custom && !custom.includes('localhost:11434')) ? `${custom}/rag` : '/rag';
+    },
+
+    kbAuthHeaders() {
+      const headers = { 'Content-Type': 'application/json' };
+      try {
+        const user = window.DuoAuth && DuoAuth.getCurrentUser ? DuoAuth.getCurrentUser() : null;
+        if (user && user.id) headers['X-DuoAI-User'] = user.id;
+      } catch (e) {}
+      return headers;
+    },
+
+    openKbManager() {
+      const modal = document.getElementById('kb-modal');
+      if (!modal) return;
+      modal.style.display = 'flex';
+      this.refreshKbFiles();
+    },
+
+    closeKbManager() {
+      const modal = document.getElementById('kb-modal');
+      if (modal) modal.style.display = 'none';
+    },
+
+    kbSetStatus(text) {
+      const el = document.getElementById('kb-upload-status');
+      if (el) el.textContent = text;
+    },
+
+    renderKbFiles(files) {
+      const box = document.getElementById('kb-files-list');
+      if (!box) return;
+      if (!Array.isArray(files) || !files.length) {
+        box.innerHTML = '<p class="text-xs text-secondary">Belum ada dokumen .md di knowledge base.</p>';
+        return;
+      }
+      const fmtSize = (n) => {
+        const b = Number(n) || 0;
+        if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + ' MB';
+        if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+        return b + ' B';
+      };
+      box.innerHTML = files.map(f => `
+        <div class="kb-file-row">
+          <span class="material-symbols-rounded icon-xs">description</span>
+          <strong class="text-xs">${Security.escapeHtml(f.file || '-')}</strong>
+          <span class="text-xs text-secondary">${fmtSize(f.size)}</span>
+        </div>`).join('');
+    },
+
+    async refreshKbFiles() {
+      try {
+        const res = await fetch(`${this.kbEndpoint()}/ingest/files`);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        const files = (data && data.files) || [];
+        this.renderKbFiles(files);
+        this.kbSetStatus(`${files.length} dokumen di knowledge base.`);
+        return files;
+      } catch (e) {
+        this.renderKbFiles([]);
+        this.kbSetStatus('Gagal memuat daftar dokumen KB (backend RAG tidak merespons).');
+        return [];
+      }
+    },
+
+    async handleKbFilePick(input) {
+      const file = input && input.files && input.files[0];
+      if (input) input.value = ''; // izinkan memilih file yang sama lagi
+      if (!file) return;
+      await this.uploadKbFile(file);
+    },
+
+    async uploadKbFile(file) {
+      const name = (file && file.name) || '';
+      if (!/\.md$/i.test(name)) {
+        this.kbSetStatus('❌ File harus berekstensi .md (dokumen teks).');
+        this.showToast('File harus .md');
+        return null;
+      }
+      if (file.size > 2 * 1024 * 1024) {
+        this.kbSetStatus('❌ File melebihi batas 2 MB.');
+        this.showToast('File terlalu besar (maks 2 MB)');
+        return null;
+      }
+      const content = await new Promise((resolve, reject) => {
+        try {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(reader.error || new Error('gagal membaca file'));
+          reader.readAsText(file);
+        } catch (e) { reject(e); }
+      }).catch(() => null);
+      if (content === null || !content.trim()) {
+        this.kbSetStatus('❌ Gagal membaca isi file atau file kosong.');
+        return null;
+      }
+      this.kbSetStatus(`⏳ Mengunggah & indexing ${name}… (embedding bisa beberapa detik)`);
+      try {
+        const res = await fetch(`${this.kbEndpoint()}/ingest`, {
+          method: 'POST',
+          headers: this.kbAuthHeaders(),
+          body: JSON.stringify({ filename: name, content })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = (data && data.error) || ('HTTP ' + res.status);
+          this.kbSetStatus(`❌ Gagal upload: ${msg}`);
+          this.showToast(`Gagal upload: ${msg}`);
+          return null;
+        }
+        const engine = data.engine || '-';
+        this.kbSetStatus(`✅ ${data.file} ter-index: ${data.chunks} chunk (engine: ${engine}${data.indexed ? '' : ', OpenSearch tidak aktif'}).`);
+        this.showToast(`Dokumen ${data.file} ter-index (${data.chunks} chunk)`);
+        this.refreshKbFiles();
+        return data;
+      } catch (e) {
+        this.kbSetStatus('❌ Gagal upload: backend RAG tidak merespons.');
+        this.showToast('Gagal upload dokumen');
+        return null;
+      }
+    },
+
+    // ------------------------------------------------------------------
     // Admin: Manajemen Pengguna & RBAC
     // ------------------------------------------------------------------
     adminEditUser(userId) {
@@ -1221,6 +1350,8 @@
     // ------------------------------------------------------------------
     adminReadUserData(userId) {
       try {
+        const cached = window.AdminUserStateCache && window.AdminUserStateCache[userId];
+        if (cached) return cached;
         const raw = localStorage.getItem('duowallet_v2_data_' + userId);
         return raw ? JSON.parse(raw) : null;
       } catch (e) {
@@ -1228,20 +1359,37 @@
       }
     },
 
+    /** Ambil state user dari backend SQLite (fallback localStorage/cache). */
+    adminFetchUserData(userId) {
+      const local = this.adminReadUserData(userId);
+      if (window.DuoStateApi && typeof window.DuoStateApi.getState === 'function') {
+        return window.DuoStateApi.getState(userId).then(res => {
+          if (res && res.exists && res.data) {
+            window.AdminUserStateCache = window.AdminUserStateCache || {};
+            window.AdminUserStateCache[userId] = res.data;
+            return res.data;
+          }
+          return local;
+        }).catch(() => local);
+      }
+      return Promise.resolve(local);
+    },
+
     adminViewUserData(userId) {
       const target = DuoAuth.getUsers().find(u => u.id === userId);
-      const data = this.adminReadUserData(userId);
-      const box = document.getElementById('admin-user-data-preview');
-      if (!box) return;
-      if (!data) {
-        box.innerHTML = `<p class="text-xs text-secondary">Belum ada data tersimpan untuk <strong>${Security.escapeHtml(target ? target.name : userId)}</strong> (akun belum pernah login di browser ini).</p>`;
-        return;
-      }
-      const wallets = data.wallets || [];
-      const personal = wallets.filter(w => w.scope === 'personal').reduce((s, w) => s + (w.balance || 0), 0);
-      const collab = wallets.filter(w => w.scope === 'collab').reduce((s, w) => s + (w.balance || 0), 0);
-      const txs = (data.transactions || []).slice(0, 8);
-      box.innerHTML = `
+      if (!document.getElementById('admin-user-data-preview')) return;
+      this.adminFetchUserData(userId).then(data => {
+        const box = document.getElementById('admin-user-data-preview');
+        if (!box) return;
+        if (!data) {
+          box.innerHTML = `<p class="text-xs text-secondary">Belum ada data tersimpan untuk <strong>${Security.escapeHtml(target ? target.name : userId)}</strong> (akun belum pernah login di browser ini).</p>`;
+          return;
+        }
+        const wallets = data.wallets || [];
+        const personal = wallets.filter(w => w.scope === 'personal').reduce((s, w) => s + (w.balance || 0), 0);
+        const collab = wallets.filter(w => w.scope === 'collab').reduce((s, w) => s + (w.balance || 0), 0);
+        const txs = (data.transactions || []).slice(0, 8);
+        box.innerHTML = `
         <div class="flex justify-between items-center mb-2">
           <strong class="text-sm">${Security.escapeHtml(target ? target.name : userId)}</strong>
           <span class="text-xs text-secondary">${(data.transactions || []).length} transaksi</span>
@@ -1265,6 +1413,7 @@
             </tbody>
           </table>
         </div>`;
+      });
     },
 
     adminResetUserData(userId) {
@@ -1276,6 +1425,8 @@
         DuoState.persist();
       } else {
         try { localStorage.removeItem('duowallet_v2_data_' + userId); } catch (e) {}
+        if (window.AdminUserStateCache) delete window.AdminUserStateCache[userId];
+        if (window.DuoStateApi) window.DuoStateApi.deleteState(userId);
       }
       this.showToast('Data pengguna direset');
       Router.navigate('S46');
@@ -1289,11 +1440,14 @@
         DuoState.data.transactions = [];
         DuoState.persist();
       } else {
-        const data = this.adminReadUserData(userId);
-        if (data) {
+        this.adminFetchUserData(userId).then(data => {
+          if (!data) return;
           data.transactions = [];
           try { localStorage.setItem('duowallet_v2_data_' + userId, JSON.stringify(data)); } catch (e) {}
-        }
+          window.AdminUserStateCache = window.AdminUserStateCache || {};
+          window.AdminUserStateCache[userId] = data;
+          if (window.DuoStateApi) window.DuoStateApi.putState(userId, data);
+        });
       }
       this.showToast('Transaksi pengguna dihapus');
       Router.navigate('S46');
@@ -1301,22 +1455,23 @@
 
     adminExportUserData(userId) {
       const target = DuoAuth.getUsers().find(u => u.id === userId);
-      const data = this.adminReadUserData(userId);
-      if (!data) { this.showToast('Tidak ada data untuk diekspor'); return; }
-      try {
-        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `duowallet_${(target ? target.name : userId).replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.json`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        URL.revokeObjectURL(url);
-        this.showToast('Data pengguna diekspor');
-      } catch (e) {
-        this.showToast('Gagal mengekspor data');
-      }
+      this.adminFetchUserData(userId).then(data => {
+        if (!data) { this.showToast('Tidak ada data untuk diekspor'); return; }
+        try {
+          const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = `duowallet_${(target ? target.name : userId).replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.json`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+          this.showToast('Data pengguna diekspor');
+        } catch (e) {
+          this.showToast('Gagal mengekspor data');
+        }
+      });
     },
 
     // ------------------------------------------------------------------
@@ -2400,6 +2555,17 @@
       const lang = DuoState.lang || 'id';
       const isId = lang === 'id';
       const isSu = lang === 'su';
+
+      // Angka keuangan dibaca fresh dari SQLite (sumber otoritatif) sebelum sysPrompt dirakit.
+      // Gagal / offline -> pakai salinan memori (hasil hidrasi/localStorage).
+      let stateSource = 'memory';
+      try {
+        if (window.DuoState && typeof DuoState.refreshFromServer === 'function') {
+          if (await DuoState.refreshFromServer()) stateSource = 'sqlite';
+        }
+      } catch (e) { /* fallback ke memori */ }
+      this._lastStateSource = stateSource;
+
       const pBal = DuoState.getPersonalBalance();
       const cBal = DuoState.getCollabBalance();
       const debt = DuoState.getSettleUpTotal();

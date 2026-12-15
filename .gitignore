@@ -15,3 +15,5 @@ venv/
 
 # Environment & temporary cache
 *.rag_index_cache.json
+.env
+data/

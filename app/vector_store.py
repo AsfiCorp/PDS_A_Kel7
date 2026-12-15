@@ -61,6 +61,9 @@ class _StdlibClient:
     def post(self, url: str, params: dict = None, json: dict = None, timeout: float = 30.0):
         return self._request("POST", url, params=params, json_data=json, timeout=timeout)
 
+    def delete(self, url: str, params: dict = None, timeout: float = 30.0):
+        return self._request("DELETE", url, params=params, timeout=timeout)
+
 
 def _get_client():
     if httpx is not None:
@@ -112,7 +115,7 @@ class VectorStore:
     ) -> None:
         with _get_client() as client:
             response = client.put(
-                f"{self.base_url}/{index_name}/_doc/{doc_id}",
+                f"{self.base_url}/{index_name}/_doc/{urllib.parse.quote(str(doc_id), safe='')}",
                 params={"refresh": "true"},
                 json={"text": text, "embedding": embedding, "metadata": metadata},
                 timeout=30.0,
@@ -134,3 +137,31 @@ class VectorStore:
             response.raise_for_status()
             data = response.json()
             return data.get("hits", {}).get("hits", [])
+
+    def delete_document(self, index_name: str, doc_id: str) -> bool:
+        """Hapus satu dokumen by _id. True bila terhapus; 404 dianggap False."""
+        with _get_client() as client:
+            response = client.delete(
+                f"{self.base_url}/{index_name}/_doc/{urllib.parse.quote(str(doc_id), safe='')}",
+                params={"refresh": "true"},
+                timeout=30.0,
+            )
+            if response.status_code == 404:
+                return False
+            response.raise_for_status()
+            return True
+
+    def delete_by_query(self, index_name: str, query: dict) -> int:
+        """Hapus semua dokumen yang cocok dengan query. Kembalikan jumlah terhapus."""
+        with _get_client() as client:
+            response = client.post(
+                f"{self.base_url}/{index_name}/_delete_by_query",
+                params={"refresh": "true"},
+                json={"query": query},
+                timeout=30.0,
+            )
+            if response.status_code == 404:
+                return 0
+            response.raise_for_status()
+            data = response.json()
+            return int(data.get("deleted") or 0)

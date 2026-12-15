@@ -3,7 +3,7 @@
 **Proyek:** DuoAI Copilot (DuoWallet Smart Ledger)  
 **Fokus catatan:** 6 pekerjaan lanjutan — observability, persistensi data, upload KB, chunking OpenSearch, guardrail prompt, agentic AI  
 **Tanggal:** 15 Desember 2026  
-**Status:** Rencana — belum dieksekusi  
+**Status:** Item #1 (Index Pattern Dashboards), #2 (State → DB SQLite), & #3 (Upload KB di UI) sudah diimplementasikan 15 Des 2026 — lihat §1–§3; item #4–#6 masih rencana
 **Prasyarat baca:** `doc/laporan_progress_rag.md` (arsitektur RAG v3)
 
 ---
@@ -18,7 +18,7 @@
 | T4 | `DuoAuth` (users/session) dan `SiteConfig` juga `localStorage`; admin panel membaca data user via `adminReadStoredUser()`. | `state.js:806-815, 960-980`; `admin.js:4-14`. |
 | T5 | Saat chat, `sysPrompt` dirakit **di browser** lalu langsung ke Ollama `/api/chat` — generation tidak tercatat Langfuse (hanya trace `rag-query`). | `app.js:2444-2483, 2505-2550`; `rag_engine.py:563-616`. |
 | T6 | Tidak ada LangGraph/LangChain/tool-calling — arsitektur sekarang *prompt stuffing* (state disuntik ke prompt). | grep `langgraph | langchain | tool_calls` = 0 hasil. |
-| T7 | OpenSearch Dashboards `:5601` alive (`DISABLE_SECURITY_DASHBOARDS_PLUGIN=true`) tapi **belum ada index pattern** untuk `nala-academic-docs` → tab Discover kosong. | `docker-compose.yml:111-123`. |
+| T7 | OpenSearch Dashboards `:5601` alive (`DISABLE_SECURITY_DASHBOARDS_PLUGIN=true`) tapi i**belum ada index pattern** untuk `nala-academic-docs` → tab Discover kosong. | `docker-compose.yml:111-123`. |
 | T8 | Vision belum ada model terpasang (Ollama hanya `duoai-copilot`, `nomic-embed-text`, `llama3.2:3b`). Upload gambar sekarang = kirim ke `/rag/vision`. | `rag_engine.py:681-743`. |
 | T9 | Sumber knowledge base sekarang **file `.md` di `knowledge-base/`** (bind-mount read-only), bukan upload via UI. | `docker-compose.yml:71`; `app/ingest.py` baca `os.listdir`. |
 | T10 | RAM VM Docker 3.9 GB; disk internal (`/`) ~99% penuh, SSD eksternal 427 GiB bebas. | `free -m`; `df -h`. |
@@ -49,6 +49,25 @@
    ```
 
 **Kriteria selesai:** `GET /api/saved_objects/_find?type=index-pattern` mengembalikan 1 pattern `nala-academic-docs*`; Discover menampilkan 5 dokumen (lalu 82 setelah item 4).
+
+**Status implementasi (15 Des 2026): SELESAI**
+
+- Script: `scripts/setup_dashboards.py` (stdlib only, idempotent) — argumen `--url`, `--pattern`, `--id`, `--wait`.
+  - Alur: tunggu `/api/status` → cek `_find?type=index-pattern` (title sama → skip create) → `POST /api/saved_objects/index-pattern/<id>` (header `osd-xsrf: true`) → set `defaultIndex` via `POST /api/opensearch-dashboards/settings`.
+  - Pattern manual yang sudah ada (id UUID) dipertahankan; script hanya memastikan menjadi `defaultIndex`.
+- Compose: service one-shot `opensearch-dashboards-init` (`profiles: [opensearch]`, `restart: "no"`, reuse image `duoai-rag-rag`, mount `./scripts:/scripts:ro`) berjalan saat `docker compose --profile opensearch up -d` lalu `Exited (0)`.
+- Unit test: `tests/test_setup_dashboards.py` (fake Dashboards API, 5 test idempotensi/create/existing/default).
+- Fallback manual UI tetap berlaku (Dashboards Management → Index patterns → Create index pattern).
+
+Verifikasi:
+```bash
+docker compose --profile opensearch up -d
+docker logs duoai-opensearch-dashboards-init          # selesai: ... created=... default=True
+curl -s "http://localhost:5601/api/saved_objects/_find?type=index-pattern"   # total=1, title "nala-academic-docs*"
+curl -s "http://localhost:5601/api/opensearch-dashboards/settings"           # defaultIndex = id pattern
+# via container (host tanpa Python):
+docker compose run --rm --no-deps -v "${PWD}:/src" -w /src rag python3 tests/test_setup_dashboards.py -v
+```
 
 ### Prompt eksekusi (1)
 ```
@@ -122,6 +141,38 @@ CREATE TABLE IF NOT EXISTS app_config (
 
 **Kriteria selesai:** Ganti browser (incognito) setelah login → saldo/transaksi sama (dari DB). `localStorage` dihapus → data tetap kembali dari server.
 
+**Status implementasi (15 Des 2026): SELESAI**
+
+- Backend DB: `app/state_db.py` (stdlib `sqlite3`, WAL, `STATE_DB_PATH` default `/app/data/duowallet.db`) — tabel `user_state`, `users` (+ kolom `data` JSON agar field lengkap user tidak hilang), `app_config`. Fungsi: `get_state/save_state/delete_state/list_users/save_users/get_config/set_config`.
+- Endpoint `rag_engine.py`:
+  - `GET /state/<user_id>` → `{data, updated_at}` / 404; `PUT /state/<user_id>` body `{data}` (validasi dict, ≤ 2 MB → 413); `DELETE /state/<user_id>`.
+  - `GET/PUT/POST /users` body `{users:[...]}` (full-sync); `GET/PUT/POST /site-config` body `{value:{...}}` — **pakai `/site-config`** (bukan `/config`) agar tidak bentrok dengan `GET /config` status vision/langfuse yang sudah ada.
+  - Validasi `user_id` regex `^[A-Za-z0-9_\-]{1,64}$`; CORS `Allow-Methods` ditambah `PUT, DELETE, OPTIONS`.
+- Compose: volume `./data:/app/data:rw` + env `STATE_DB_PATH=/app/data/duowallet.db` di service `rag` (`data/` masuk `.gitignore`).
+- Frontend `state.js`: `window.DuoStateApi` (fetch `/rag/state|users|site-config`, semua error ditelan); `DuoState.persist()` tetap tulis localStorage lalu PUT debounce 500 ms; `initPersistence()` memanggil `hydrateFromServer()` (200 → pakai data server; 404 → migrasi one-time PUT data lokal; gagal → fallback localStorage). `DuoAuth.hydrateFromServer()` seed `DEFAULT_USERS` bila DB users kosong; `SiteConfig.hydrateFromServer()` seed config lokal bila kosong. `DuoState.reset()`, `DuoAuth.saveUsers()`, `SiteConfig.save()/reset()`, `DuoAuth.deleteUser()` ikut sinkron ke server.
+- `admin.js` + `app.js`: ringkasan/preview/ekspor/hapus-transaksi/reset data user kini mengambil `GET /rag/state/<id>` lewat cache `AdminUserStateCache`, fallback localStorage (tabel data tab di-refresh async via `#admin-users-data-tbody`).
+- Integrasi `/rag/chat` → state SQLite (jembatan ke item #6 fase 1): `build_user_state_context(user_id)` (`rag_engine.py`) membaca `get_state(uid)` lalu merangkum user aktif, total saldo pribadi/kas bersama, dompet, anggaran, target tabungan, tagihan, transaksi terakhir, utang patungan belum lunas, estimasi Safe-to-Spend (rumus sama dengan frontend), pemasukan bulanan. `uid` diambil dari header `X-DuoAI-User` / `payload.user_id`; bisa di-opt-out dengan `include_state: false`. Ringkasan disuntikkan lewat `build_messages(question, context, user_context=...)` (`app/rag_prompt.py`) sebagai system message "KONTEKS DATA PENGGUNA"; respons `/chat` menambah field `user_state` (bool) dan metadata Langfuse `user_state`.
+- Angka keuangan di chat UI dibaca fresh dari SQLite: `DuoState.refreshFromServer()` (`state.js`) melakukan flush save tertunda (PUT) lalu `GET /rag/state/<uid>`, memperbarui `DuoState.data` + cache localStorage; `generateAiResponse()` (`app.js`) memanggilnya **sebelum** menghitung saldo/budget/safe-to-spend/utang untuk `sysPrompt`. Bila backend gagal/offline → fallback ke salinan memori (tidak pernah blank). `UI._lastStateSource` = `"sqlite"` / `"memory"` untuk audit. Test: `tests/test_chat_state_fresh.js` (urutan GET state → /rag/query → /api/chat, sysPrompt memuat angka SQLite, fallback saat gagal) + kasus baru di `tests/test_state_sync.js`.
+  - Test: `tests/test_state_context.py` (11 test: isi ringkasan + batas max_chars + data tidak rapi, `build_messages` backward-compatible, dan API `/chat` dengan `X-DuoAI-User` / `user_id` / `include_state:false` / user tidak dikenal).
+  - Catatan: frontend chat (`app.js`) masih merakit `sysPrompt` di browser lalu memanggil Ollama `/api/chat` (T5); `/rag/chat` kini siap memakai state DB bila pemanggil mengarahkan chat ke endpoint tersebut (langkah Fase 1 item #6).
+- Robustness proxy: `docker/nginx.conf` memakai `resolver 127.0.0.11 valid=10s` + `proxy_pass` variabel untuk `/rag/` agar restart/recreate container `rag` (IP baru) tidak menyebabkan 502 tanpa restart nginx.
+- Test: `tests/test_state_db.py` (5 unit test DB + 4 API test HTTP), `tests/test_state_sync.js` (8 skenario sync/fallback, masuk `tests/run_all.js`); `node --check` state.js/admin.js/app.js; 6 test JS lama tetap lulus.
+
+Verifikasi:
+```bash
+# API via proxy nginx
+curl -s http://localhost:8080/rag/state/usr_rina                          # 404 bila belum ada
+curl -s -X PUT http://localhost:8080/rag/state/usr_rina -H "Content-Type: application/json" \
+  -d '{"data":{"wallets":[{"id":"w1","balance":250000}],"transactions":[]}}'
+curl -s http://localhost:8080/rag/state/usr_rina
+# via container (host tanpa Python):
+docker compose run --rm --no-deps -v "${PWD}:/src" -w /src rag python3 tests/test_state_db.py -v
+node tests/run_all.js
+# cek file DB di host: data/duowallet.db (volume ./data)
+```
+
+**Catatan:** password user masih disimpan apa adanya (kolom `password_hash`) agar kompatibel dengan alur login `DuoAuth.login`; hashing (`scrypt`/`bcrypt`) dapat menjadi langkah lanjutan. Alternatif UI: data user kini tetap kembali utuh saat localStorage dihapus selama backend hidup.
+
 ### Prompt eksekusi (2)
 ```
 Kerjakan item #2 "Pindahkan state.js ke DB" di doc/rencana_evolution_rag_v4.md.
@@ -172,6 +223,34 @@ Langkah:
 5. Update `docker-compose.yml`: `./knowledge-base:/app/knowledge-base:rw`.
 
 **Kriteria selesai:** Admin upload `sop-baru.md` dari UI → muncul di `GET /rag/ingest/files` dan bisa di-retrieve via `/rag/query`; dokumen tidak lewat vision.
+
+**Status implementasi (15 Des 2026): SELESAI (tanpa fitur hapus)**
+
+- Backend (`rag_engine.py`):
+  - `GET /ingest/files` → `{files:[{file,size,modified}]}` dari `kb_folder()` (read-only, semua akun).
+  - `POST /ingest` body `{filename, content}` → semua akun boleh upload (tanpa guard role; `X-DuoAI-User`/`payload.user_id` hanya dicatat sebagai `uploaded_by`).
+  - Validasi: nama harus `.md` + basename (regex `^[A-Za-z0-9_\-][A-Za-z0-9_\-\. ]{0,78}\.md$`, tolak `..`, `/`, `\`, dot-prefix) → 400; content kosong → 400; > 2 MB (`MAX_KB_MB`) → 413; chunk > 80 (`MAX_KB_CHUNKS`) → 413; chunk kosong → 422; embed gagal → 502 (file tidak ditulis — embed dilakukan sebelum tulis disk).
+  - Simpan atomik (tmp → `os.replace`) ke `kb_folder()`, `_split_md(content, filename)` → `embed_texts` → OpenSearch chunk-level via `_opensearch_index_chunks()` (`doc_id = filename#i`, metadata `{source, file, chunk_index, chunker, chars)`; sebelum insert hapus legacy `_id=filename` + `delete_by_query metadata.file.keyword`) → `_rebuild_memory_index()` + `_write_cache()` (cache `.rag_index_cache.json` ikut diperbarui, vektor lama dipakai ulang by-text).
+  - Respons `{ok, file, chunks, indexed, engine, bytes, uploaded_by}`; `engine` = `opensearch` bila OpenSearch ter-index, else `in-memory`.
+  - **Tidak ada `DELETE /ingest/<file>`** (tanpa fitur hapus dokumen dari UI/API; hapus manual lewat file di `knowledge-base/` di luar UI).
+  - Helper baru: `kb_folder()`, `valid_kb_filename()`, `_collect_chunks()`, `_write_cache()`, `_rebuild_memory_index(precomputed=None)`, `_opensearch_delete_file()`, `_opensearch_index_chunks()`, `_list_kb_files()`, `ingest_kb_file()`; `build_index`/`chunk_eval`/`ingest_opensearch` kini memakai `kb_folder()` & `_write_cache()`.
+  - `app/vector_store.py`: tambah `_StdlibClient.delete()`, `VectorStore.delete_document()`, `VectorStore.delete_by_query()`, dan URL-encode `doc_id` (agar `filename#i` aman).
+- Compose: bind mount `./knowledge-base:/app/knowledge-base:rw`.
+- Frontend: modal **📚 Knowledge Base (.md)** (`#kb-modal` di `index.html`) dibuka dari ikon buku di header chat DuoAI — `#ai-kb-btn` (mobile) & `#desk-ai-kb-btn` (desktop) → `UI.openKbManager()`. Isi: input file `.md` (`FileReader.readAsText()` → `POST /rag/ingest`), daftar dokumen dari `GET /rag/ingest/files`, status upload; tanpa tombol hapus. Method `UI`: `openKbManager/closeKbManager/refreshKbFiles/renderKbFiles/handleKbFilePick/uploadKbFile/kbSetStatus/kbEndpoint/kbAuthHeaders`; style `.kb-modal*`/`.kb-file-row` di `styles.css`. Keterangan di modal membedakan dari upload gambar (Vision).
+- Test: `tests/test_ingest_api.py` (11 test: files kosong, upload tanpa header & dengan user biasa → 200, daftar file, validasi non-.md/traversal/kosong/>2MB, re-upload tidak menduplikasi + doc_id `filename#i` + delete_by_query, embed gagal → 502 tanpa file, `DELETE /ingest/x.md` → 404); `tests/test_kb_ui.js` (markup modal/tombol, method UI, tidak ada `deleteKbFile`/tombol hapus) masuk `tests/run_all.js`.
+
+Verifikasi live (15 Des 2026):
+```bash
+curl -s http://localhost:8080/rag/ingest/files          # daftar 5 dokumen .md
+curl -s -X POST http://localhost:8080/rag/ingest -H "Content-Type: application/json" \
+  -H "X-DuoAI-User: usr_rina" -d '{"filename":"sop-beasiswa.md","content":"# SOP Beasiswa ..."}'
+#  -> {"ok":true,"file":"sop-beasiswa.md","chunks":2,"indexed":true,"engine":"opensearch","uploaded_by":"usr_rina"}
+curl -s "http://localhost:9200/nala-academic-docs/_count"   # 5 -> 7 (chunk sop-beasiswa.md#0/#1)
+curl -s -X POST http://localhost:8080/rag/query -H "Content-Type: application/json" \
+  -d '{"query":"syarat beasiswa unggulan ipk minimal","top_k":5}'
+#  -> engine opensearch; top-1 source "sop-beasiswa.md > SOP Beasiswa Unggulan > Syarat Pendaftaran"
+```
+Catatan: dokumen uji live sudah dihapus kembali (file host + 2 chunk OpenSearch) dan `rag` di-restart sehingga kembali 82 chunk / 5 dokumen legacy.
 
 ### Prompt eksekusi (3)
 ```

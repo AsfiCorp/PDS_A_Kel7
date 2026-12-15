@@ -26,11 +26,13 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import request as urlreq
+from urllib.parse import unquote
 
 try:
     sys.stdout.reconfigure(line_buffering=True)
@@ -39,6 +41,25 @@ except Exception:
 
 from app.vector_store import VectorStore
 from app.ingest import ingest_documents
+from app.state_db import (
+    MAX_STATE_BYTES as STATE_MAX_BYTES,
+    MAX_USERS_BYTES as USERS_MAX_BYTES,
+    SITE_CONFIG_KEY,
+    delete_state,
+    get_config,
+    get_state,
+    init_db,
+    list_users,
+    save_state,
+    save_users,
+    set_config,
+    valid_user_id,
+)
+
+try:
+    init_db()
+except Exception as _state_err:  # jangan gagalkan import bila disk belum siap
+    print(f"[rag] peringatan: DB state belum siap: {_state_err}")
 
 OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
 EMBED_MODEL = os.environ.get("EMBED_MODEL", "nomic-embed-text")
@@ -488,34 +509,235 @@ def _cos(a, b):
     return dot / (na * nb) if na and nb else 0.0
 
 
-def build_index(force=False, lf_trace=None):
-    """Bangun (atau muat dari cache) index vektor seluruh knowledge base."""
-    global _chunks, _vectors, _ready
+def kb_folder():
+    """Folder knowledge base aktif (dipakai build_index, chunk_eval, ingest, upload)."""
+    env_dir = os.environ.get("KB_DIR")
+    if env_dir and os.path.isdir(env_dir):
+        return env_dir
+    default = os.path.join(BASE_DIR, "knowledge-base")
+    return default if os.path.isdir(default) else KB_DIR
+
+
+KB_FILENAME_RE = re.compile(r"^[A-Za-z0-9_\-][A-Za-z0-9_\-\. ]{0,78}\.md$")
+MAX_KB_BYTES = int(float(os.environ.get("MAX_KB_MB", "2")) * 1024 * 1024)
+MAX_KB_CHUNKS = int(os.environ.get("MAX_KB_CHUNKS", "80"))
+_kb_lock = threading.Lock()
+
+
+def valid_kb_filename(name):
+    """True bila nama file .md aman (basename, tanpa traversal)."""
+    if not isinstance(name, str):
+        return False
+    if ".." in name or "/" in name or "\\" in name or name.startswith("."):
+        return False
+    return bool(KB_FILENAME_RE.match(name))
+
+
+def _chunk_owner(source):
+    """Nama file pemilik chunk dari field source (breadcrumb 'file.md > H1' atau 'data.jsonl#cat')."""
+    head = str(source or "").split(" > ", 1)[0]
+    if "#" in head:
+        head = head.split("#", 1)[0]
+    return head
+
+
+def _collect_chunks():
+    """Kumpulkan seluruh chunk dari JSONL + knowledge-base (urutan kanonik sama dengan build_index)."""
     chunks = []
-    # 1. Dokumen JSONL
     for name in _JSONL_DOCS:
         for folder in [KB_DIR, BASE_DIR]:
             p = os.path.join(folder, name)
             if os.path.exists(p):
                 chunks += _split_jsonl(p, name)
                 break
-    # 2. Dokumen akademik di knowledge-base/ (Module 10-16: presiden-indonesia, sop-cuti, sop-krs)
-    kb_folder = os.path.join(BASE_DIR, "knowledge-base") if os.path.isdir(os.path.join(BASE_DIR, "knowledge-base")) else KB_DIR
-    if os.path.isdir(kb_folder):
-        for fname in sorted(os.listdir(kb_folder)):
+    folder = kb_folder()
+    if os.path.isdir(folder):
+        for fname in sorted(os.listdir(folder)):
             if fname.endswith(".md"):
-                fp = os.path.join(kb_folder, fname)
+                fp = os.path.join(folder, fname)
                 with open(fp, encoding="utf-8") as f:
                     chunks += _split_md(f.read(), fname)
-    # 3. Fallback dokumen panduan DuoAI jika knowledge-base tidak ditemukan
     if not chunks:
         for name in _MD_DOCS:
-            for folder in [KB_DIR, BASE_DIR, os.path.join(BASE_DIR, "doc")]:
-                p = os.path.join(folder, name)
+            for guess in [KB_DIR, BASE_DIR, os.path.join(BASE_DIR, "doc")]:
+                p = os.path.join(guess, name)
                 if os.path.exists(p):
                     with open(p, encoding="utf-8") as f:
                         chunks += _split_md(f.read(), name)
                     break
+    return chunks
+
+
+def _write_cache(chunks, vectors):
+    """Tulis ulang .rag_index_cache.json dengan signature yang sama seperti build_index."""
+    try:
+        sig = hashlib.md5(
+            (CHUNKER_VERSION + "\x00" + "\x00".join(ch["text"] for ch in chunks)).encode("utf-8")
+        ).hexdigest()
+        with open(CACHE, "w", encoding="utf-8") as f:
+            json.dump({"model": EMBED_MODEL, "sig": sig, "chunker": CHUNKER_VERSION,
+                       "chunks": chunks, "vectors": vectors}, f)
+        return True
+    except Exception as e:
+        print(f"[rag] gagal menulis cache: {e}")
+        return False
+
+
+def _rebuild_memory_index(precomputed=None):
+    """Sinkronkan _chunks/_vectors dengan isi KB di disk; vektor lama dipakai ulang (reuse by text).
+
+    precomputed: dict {text: vector} opsional (hasil embed upload) agar tidak embed dua kali.
+    """
+    global _chunks, _vectors, _ready
+    with _kb_lock:
+        old_map = {c["text"]: v for c, v in zip(_chunks, _vectors) if v}
+    if precomputed:
+        for text, vec in precomputed.items():
+            if vec:
+                old_map[text] = vec
+    chunks = _collect_chunks()
+    if not chunks:
+        return False
+    missing = [i for i, c in enumerate(chunks) if c["text"] not in old_map]
+    vectors = [old_map.get(c["text"]) for c in chunks]
+    if missing:
+        new_vecs = embed_texts([chunks[i]["text"] for i in missing])
+        for j, i in enumerate(missing):
+            vectors[i] = new_vecs[j] if j < len(new_vecs) else []
+    ok = all(v for v in vectors)
+    with _kb_lock:
+        _chunks, _vectors, _ready = chunks, vectors, ok
+    if ok:
+        _write_cache(chunks, vectors)
+    return ok
+
+
+def _opensearch_delete_file(filename):
+    """Hapus dokumen OpenSearch milik satu file (legacy _id=filename + chunk metadata.file)."""
+    if not _vector_store:
+        return 0
+    removed = 0
+    try:
+        if _vector_store.delete_document(OPENSEARCH_INDEX, filename):
+            removed += 1
+    except Exception as e:
+        print(f"[rag] hapus legacy doc '{filename}' gagal: {e}")
+    try:
+        removed += _vector_store.delete_by_query(
+            OPENSEARCH_INDEX, {"term": {"metadata.file.keyword": filename}})
+    except Exception as e:
+        print(f"[rag] delete_by_query '{filename}' gagal: {e}")
+    return removed
+
+
+def _opensearch_index_chunks(filename, chunks, vectors):
+    """Ganti dokumen OpenSearch milik satu file dengan chunk-level (doc_id filename#i)."""
+    if not _vector_store:
+        return False
+    try:
+        _vector_store.ensure_index(OPENSEARCH_INDEX)
+    except Exception as e:
+        print(f"[rag] ensure_index OpenSearch gagal: {e}")
+        return False
+    _opensearch_delete_file(filename)
+    try:
+        for i, (ch, vec) in enumerate(zip(chunks, vectors)):
+            _vector_store.index_document(
+                OPENSEARCH_INDEX,
+                doc_id=f"{filename}#{i}",
+                text=ch["text"],
+                embedding=vec,
+                metadata={"source": ch["source"], "file": filename, "chunk_index": i,
+                          "chunker": CHUNKER_VERSION, "chars": len(ch["text"])},
+            )
+        return True
+    except Exception as e:
+        print(f"[rag] index chunk OpenSearch gagal untuk '{filename}': {e}")
+        return False
+
+
+def _list_kb_files(folder=None):
+    """Daftar file .md di folder KB (nama, ukuran, mtime) — untuk GET /ingest/files."""
+    folder = folder or kb_folder()
+    out = []
+    if not os.path.isdir(folder):
+        return out
+    for fname in sorted(os.listdir(folder)):
+        if not fname.endswith(".md"):
+            continue
+        fp = os.path.join(folder, fname)
+        if not os.path.isfile(fp):
+            continue
+        try:
+            st = os.stat(fp)
+            out.append({"file": fname, "size": st.st_size,
+                        "modified": datetime.datetime.fromtimestamp(
+                            st.st_mtime, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")})
+        except OSError:
+            out.append({"file": fname, "size": 0, "modified": None})
+    return out
+
+
+def ingest_kb_file(filename, content, uploaded_by=None):
+    """Validasi + simpan file .md ke knowledge-base, chunk, embed, index (memory + OpenSearch).
+
+    Terbuka untuk semua akun (tanpa guard role); uploaded_by hanya dicatat untuk audit.
+    Mengembalikan (http_status, body_dict).
+    """
+    if not valid_kb_filename(filename):
+        return 400, {"error": "nama file tidak valid (harus *.md, tanpa path/traversal)"}
+    if not isinstance(content, str) or not content.strip():
+        return 400, {"error": "field 'content' (teks markdown) wajib diisi"}
+    content = content.replace("\r\n", "\n").replace("\r", "\n")
+    raw = content.encode("utf-8")
+    if len(raw) > MAX_KB_BYTES:
+        return 413, {"error": f"dokumen melebihi batas {MAX_KB_BYTES // (1024 * 1024)} MB"}
+    chunks = _split_md(content, filename)
+    if not chunks:
+        return 422, {"error": "dokumen tidak menghasilkan chunk (isi kosong / tanpa konten)"}
+    if len(chunks) > MAX_KB_CHUNKS:
+        return 413, {"error": f"dokumen terlalu panjang ({len(chunks)} chunk > {MAX_KB_CHUNKS})"}
+
+    # Embed dulu sebelum menulis disk: gagal embed -> file lama (bila ada) tidak tersentuh.
+    vectors = embed_texts([c["text"] for c in chunks])
+    if not vectors or len(vectors) != len(chunks) or any(not v for v in vectors):
+        return 502, {"error": "gagal membuat embedding (Ollama + nomic-embed-text siap?)"}
+
+    folder = kb_folder()
+    try:
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, filename)
+        tmp = path + ".tmp-" + uuid.uuid4().hex[:8]
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    except Exception as e:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        return 500, {"error": "gagal menyimpan dokumen", "detail": str(e)}
+
+    indexed = _opensearch_index_chunks(filename, chunks, vectors)
+    ok = _rebuild_memory_index({c["text"]: v for c, v in zip(chunks, vectors)})
+    print(f"[rag] upload KB: {filename} ({len(chunks)} chunk, os={'ya' if indexed else 'tidak'}, "
+          f"memory={'ya' if ok else 'tidak'}) oleh {uploaded_by or 'anonim'}")
+    return 200, {
+        "ok": True,
+        "file": filename,
+        "chunks": len(chunks),
+        "indexed": bool(indexed),
+        "engine": "opensearch" if indexed else ("in-memory" if ok else "none"),
+        "bytes": len(raw),
+        "uploaded_by": uploaded_by,
+    }
+
+
+def build_index(force=False, lf_trace=None):
+    """Bangun (atau muat dari cache) index vektor seluruh knowledge base."""
+    global _chunks, _vectors, _ready
+    chunks = _collect_chunks()
 
     if not chunks:
         print("[rag] PERINGATAN: tidak ada dokumen knowledge base ditemukan")
@@ -547,12 +769,7 @@ def build_index(force=False, lf_trace=None):
     ok = all(len(v) > 0 for v in _vectors)
     _ready = ok
     if ok:
-        try:
-            with open(CACHE, "w", encoding="utf-8") as f:
-                json.dump({"model": EMBED_MODEL, "sig": sig, "chunker": CHUNKER_VERSION,
-                           "chunks": _chunks, "vectors": _vectors}, f)
-        except Exception:
-            pass
+        _write_cache(_chunks, _vectors)
     elapsed = time.time() - t0
     print(f"[rag] index dibangun: {len(_chunks)} chunk dalam {elapsed:.1f}s (ready={ok})")
     LANGFUSE.end_span(lf_span, output={"chunks": len(_chunks), "ready": ok},
@@ -743,12 +960,128 @@ def vision_answer(question, image_b64, mime=None, lf_trace=None, session_id=None
     }
 
 
-def chat_answer(question, context="", lf_trace=None, session_id=None, model=None):
+def _num(n):
+    """Koersi aman ke float (data user bisa saja berisi string/None)."""
+    try:
+        return float(n or 0)
+    except Exception:
+        return 0.0
+
+
+def _fmt_rp(n):
+    """Format angka rupiah ringkas untuk konteks prompt (mis. Rp1.250.000)."""
+    v = int(round(_num(n)))
+    sign = "-" if v < 0 else ""
+    return f"{sign}Rp{abs(v):,}".replace(",", ".")
+
+
+def _state_items(section):
+    return section if isinstance(section, list) else []
+
+
+def build_user_state_context(user_id, max_transactions=8, max_chars=4000):
+    """Ringkas state keuangan user dari SQLite (app/state_db.py) jadi konteks prompt.
+
+    Hanya membaca user_id yang diberikan pemanggil (tidak pernah user lain).
+    Mengembalikan string kosong bila user_id kosong / state tidak ada / error.
+    """
+    if not user_id:
+        return ""
+    try:
+        row = get_state(user_id)
+    except Exception as e:
+        print(f"[rag] gagal membaca state user '{user_id}': {e}")
+        return ""
+    if not row or not isinstance(row.get("data"), dict):
+        return ""
+    data = row["data"]
+    lines = []
+
+    user = data.get("currentUser") if isinstance(data.get("currentUser"), dict) else {}
+    if user.get("name") or user.get("email"):
+        lines.append(f"User aktif: {user.get('name', '-')} ({user.get('email', '-')}, role={user.get('role', '-')})")
+
+    wallets = [w for w in _state_items(data.get("wallets")) if isinstance(w, dict)]
+    personal = sum(_num(w.get("balance")) for w in wallets if w.get("scope") == "personal")
+    collab = sum(_num(w.get("balance")) for w in wallets if w.get("scope") == "collab")
+    lines.append(f"Total saldo pribadi: {_fmt_rp(personal)}; kas bersama: {_fmt_rp(collab)}")
+    if wallets:
+        lines.append("Dompet: " + "; ".join(
+            f"{w.get('name', 'Dompet')} ({w.get('scope', '-')}) {_fmt_rp(w.get('balance'))}" for w in wallets
+        ))
+
+    budgets = data.get("budgets") if isinstance(data.get("budgets"), dict) else {}
+    for scope in ("personal", "collab"):
+        items = [b for b in _state_items(budgets.get(scope)) if isinstance(b, dict)]
+        if items:
+            lines.append(f"Anggaran {scope}: " + "; ".join(
+                f"{b.get('category', '-')} {_fmt_rp(b.get('spent'))}/{_fmt_rp(b.get('limit'))}" for b in items
+            ))
+
+    goals = data.get("goals") if isinstance(data.get("goals"), dict) else {}
+    for scope in ("personal", "collab"):
+        items = [g for g in _state_items(goals.get(scope)) if isinstance(g, dict)]
+        if items:
+            lines.append(f"Target tabungan {scope}: " + "; ".join(
+                f"{g.get('name', '-')} {_fmt_rp(g.get('saved') if g.get('saved') is not None else g.get('current'))}"
+                f"/{_fmt_rp(g.get('target'))} (status {g.get('status', '-')})"
+                for g in items
+            ))
+
+    bills = data.get("bills") if isinstance(data.get("bills"), dict) else {}
+    for scope in ("personal", "collab"):
+        items = [b for b in _state_items(bills.get(scope)) if isinstance(b, dict)]
+        if items:
+            lines.append(f"Tagihan {scope}: " + "; ".join(
+                f"{b.get('name', '-')} {_fmt_rp(b.get('amount'))} ({b.get('status', '-')})" for b in items
+            ))
+
+    txs = [t for t in _state_items(data.get("transactions")) if isinstance(t, dict)]
+    if txs:
+        lines.append(f"Transaksi terakhir (total {len(txs)}): " + "; ".join(
+            f"{t.get('date', '-')} {t.get('merchant') or t.get('title') or 'Transaksi'} "
+            f"{'+' if _num(t.get('amount')) >= 0 else '-'}{_fmt_rp(abs(_num(t.get('amount'))))} "
+            f"[{t.get('category', '-')}{', shared' if t.get('shared') else ''}]"
+            for t in txs[:max_transactions]
+        ))
+    debt = sum(_num(t.get("dimasOwes")) for t in txs if t.get("shared") and not t.get("isSettled"))
+    if debt:
+        lines.append(f"Total utang patungan belum lunas (Dimas owes): {_fmt_rp(debt)}")
+
+    # Safe-to-Spend harian — rumus sama dengan frontend DuoState.getSafeToSpendDaily
+    unpaid_bills = sum(
+        _num(b.get("amount")) for b in _state_items(bills.get("personal"))
+        if isinstance(b, dict) and b.get("status") != "Paid"
+    )
+    goals_commit = sum(
+        _num(g.get("monthlyCommitment")) for g in _state_items(goals.get("personal"))
+        if isinstance(g, dict)
+    )
+    raw_buffer = data.get("safetyBuffer")
+    buffer_rp = _num(raw_buffer) if isinstance(raw_buffer, (int, float)) else 500000
+    raw_days = data.get("daysLeftInMonth")
+    days = max(1, int(_num(raw_days))) if isinstance(raw_days, (int, float)) and raw_days else 8
+    safe_daily = int(max(0, personal - unpaid_bills - goals_commit - buffer_rp)) // days
+    lines.append(
+        f"Safe-to-Spend harian (estimasi backend): {_fmt_rp(safe_daily)}/hari "
+        f"(saldo pribadi {_fmt_rp(personal)} - tagihan belum bayar {_fmt_rp(unpaid_bills)} "
+        f"- komitmen goal {_fmt_rp(goals_commit)} - buffer {_fmt_rp(buffer_rp)}) / {days} hari"
+    )
+    if isinstance(data.get("monthlyIncome"), (int, float)) and data.get("monthlyIncome"):
+        lines.append(f"Pemasukan bulanan: {_fmt_rp(data.get('monthlyIncome'))}")
+
+    context = "\n".join(f"- {ln}" for ln in lines)
+    if len(context) > max_chars:
+        context = context[:max_chars].rsplit("\n", 1)[0] + "\n- ...(ringkasan dipotong)"
+    return context
+
+
+def chat_answer(question, context="", lf_trace=None, session_id=None, model=None, user_context=""):
     """Generation LLM (duoai-copilot) dengan konteks RAG — dicatat sebagai span generation."""
     from app.rag_prompt import build_messages  # helper prompt terpusat
 
     mdl = model or os.environ.get("LLM_MODEL", "duoai-copilot")
-    messages = build_messages(question, context)
+    messages = build_messages(question, context, user_context=user_context)
     g_start = time.time()
     try:
         res = _post("/api/chat", {"model": mdl, "messages": messages,
@@ -759,7 +1092,8 @@ def chat_answer(question, context="", lf_trace=None, session_id=None, model=None
             input_data={"messages": messages, "context_chars": len(context or "")},
             output=raw, usage=_normalize_usage(res),
             start=g_start, end=time.time(),
-            metadata={"duration_s": round(time.time() - g_start, 2), "rag": bool(context)},
+            metadata={"duration_s": round(time.time() - g_start, 2), "rag": bool(context),
+                      "user_state": bool(user_context)},
         )
         return {"answer": raw, "model": mdl, "engine": "ollama-chat",
                 "elapsed_s": round(time.time() - g_start, 2)}
@@ -780,6 +1114,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-DuoAI-Session, X-DuoAI-User")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.end_headers()
         self.wfile.write(body)
 
@@ -827,6 +1162,24 @@ class Handler(BaseHTTPRequestHandler):
                 # URL untuk membuka trace di UI Langfuse (dipakai tombol "Lihat trace")
                 "langfuse_trace_url": LANGFUSE_TRACE_URL,
             })
+        elif path.startswith("/state/"):
+            # Evolution v4 #2 — state keuangan user (SQLite)
+            user_id = unquote(path[len("/state/"):])
+            if not valid_user_id(user_id):
+                self._send(400, {"error": "user_id tidak valid"})
+                return
+            row = get_state(user_id)
+            if not row:
+                self._send(404, {"error": "not found"})
+                return
+            self._send(200, {"data": row["data"], "updated_at": row["updated_at"]})
+        elif path == "/users":
+            self._send(200, {"users": list_users()})
+        elif path == "/site-config":
+            self._send(200, {"value": get_config(SITE_CONFIG_KEY)})
+        elif path == "/ingest/files":
+            # Evolution v4 #3: daftar dokumen KB (read-only, semua akun)
+            self._send(200, {"files": _list_kb_files()})
         else:
             self._send(404, {"error": "not found"})
 
@@ -861,12 +1214,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         k = int(payload.get("top_k") or TOP_K)
         sid, uid = self._session(payload)
+        # Evolution v4 #2/#6: baca ringkasan state user aktif dari SQLite (hanya uid sendiri)
+        state_ctx = ""
+        if uid and payload.get("include_state", True) is not False:
+            state_ctx = build_user_state_context(uid)
         lf = LANGFUSE.start("rag-chat", input_data={"query": q, "top_k": k},
-                            metadata={"endpoint": "/chat"}, session_id=sid,
-                            user_id=uid, tags=["rag", "chat"])
+                            metadata={"endpoint": "/chat", "user_state": bool(state_ctx)},
+                            session_id=sid, user_id=uid, tags=["rag", "chat"])
         try:
             rag = query(q, k, lf_trace=lf)
-            out = chat_answer(q, rag.get("context", ""), lf_trace=lf, session_id=sid)
+            out = chat_answer(q, rag.get("context", ""), lf_trace=lf, session_id=sid,
+                              user_context=state_ctx)
             if out.get("error"):
                 LANGFUSE.finish(lf, level="ERROR", status_message=out.get("detail"))
                 self._send(502, out)
@@ -875,10 +1233,12 @@ class Handler(BaseHTTPRequestHandler):
                              "sources": rag.get("sources", []),
                              "engine": rag.get("engine"),
                              "elapsed_s": out.get("elapsed_s"),
+                             "user_state": bool(state_ctx),
                              "trace_id": (lf or {}).get("trace_id")})
             LANGFUSE.finish(lf, output={"answer": out["answer"],
                                         "sources": rag.get("sources", [])},
-                            metadata={"engine": rag.get("engine")})
+                            metadata={"engine": rag.get("engine"),
+                                      "user_state": bool(state_ctx)})
         except Exception as e:
             traceback.print_exc()
             LANGFUSE.finish(lf, level="ERROR", status_message=str(e))
@@ -937,6 +1297,105 @@ class Handler(BaseHTTPRequestHandler):
                             int(value), payload.get("comment"))
         self._send(200 if ok else 503, {"ok": ok, "langfuse": LANGFUSE.enabled})
 
+    def _handle_ingest_upload(self, payload):
+        """Evolution v4 #3: upload dokumen .md ke knowledge base (semua akun)."""
+        raw_name = payload.get("filename") if isinstance(payload, dict) else None
+        filename = raw_name.strip() if isinstance(raw_name, str) else ""
+        content = payload.get("content") if isinstance(payload, dict) else None
+        sid, uid = self._session(payload)
+        status, body = ingest_kb_file(filename, content, uploaded_by=uid)
+        self._send(status, body)
+
+    # ---- Evolution v4 #2: state user / users / site-config (SQLite) ----
+    @staticmethod
+    def _json_bytes(obj):
+        return len(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+
+    def _handle_save_state(self, user_id, payload):
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            self._send(400, {"error": "field 'data' (objek JSON) wajib diisi"})
+            return
+        if self._json_bytes(data) > STATE_MAX_BYTES:
+            self._send(413, {"error": "data melebihi batas 2 MB"})
+            return
+        try:
+            updated_at = save_state(user_id, data)
+        except Exception as e:
+            self._send(500, {"error": "gagal menyimpan state", "detail": str(e)})
+            return
+        self._send(200, {"ok": True, "user_id": user_id, "updated_at": updated_at})
+
+    def _handle_save_users(self, payload):
+        users = payload.get("users") if isinstance(payload, dict) else None
+        if not isinstance(users, list):
+            self._send(400, {"error": "field 'users' (array) wajib diisi"})
+            return
+        if self._json_bytes(users) > USERS_MAX_BYTES:
+            self._send(413, {"error": "users melebihi batas 5 MB"})
+            return
+        try:
+            count = save_users(users)
+        except Exception as e:
+            self._send(500, {"error": "gagal menyimpan users", "detail": str(e)})
+            return
+        self._send(200, {"ok": True, "count": count})
+
+    def _handle_save_site_config(self, payload):
+        value = payload.get("value") if isinstance(payload, dict) else None
+        if not isinstance(value, dict):
+            self._send(400, {"error": "field 'value' (objek JSON) wajib diisi"})
+            return
+        if self._json_bytes(value) > STATE_MAX_BYTES:
+            self._send(413, {"error": "value melebihi batas 2 MB"})
+            return
+        try:
+            updated_at = set_config(SITE_CONFIG_KEY, value)
+        except Exception as e:
+            self._send(500, {"error": "gagal menyimpan site config", "detail": str(e)})
+            return
+        self._send(200, {"ok": True, "updated_at": updated_at})
+
+    def _state_route(self, payload, save_handler):
+        """PUT /state/<user_id> — validasi id lalu panggil handler simpan."""
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if not path.startswith("/state/"):
+            return False
+        user_id = unquote(path[len("/state/"):])
+        if not valid_user_id(user_id):
+            self._send(400, {"error": "user_id tidak valid"})
+            return True
+        save_handler(user_id, payload)
+        return True
+
+    def do_PUT(self):
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        try:
+            payload = self._read_json()
+        except Exception:
+            self._send(400, {"error": "bad json"})
+            return
+        if self._state_route(payload, self._handle_save_state):
+            return
+        if path == "/users":
+            self._handle_save_users(payload)
+        elif path == "/site-config":
+            self._handle_save_site_config(payload)
+        else:
+            self._send(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if path.startswith("/state/"):
+            user_id = unquote(path[len("/state/"):])
+            if not valid_user_id(user_id):
+                self._send(400, {"error": "user_id tidak valid"})
+                return
+            deleted = delete_state(user_id)
+            self._send(200 if deleted else 404, {"ok": deleted})
+        else:
+            self._send(404, {"error": "not found"})
+
     def do_POST(self):
         path = self.path.split("?")[0].rstrip("/") or "/"
         try:
@@ -944,11 +1403,19 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self._send(400, {"error": "bad json"})
             return
+        # Evolution v4 #2: dukung POST /users & POST /site-config (alias PUT)
+        if path == "/users":
+            self._handle_save_users(payload)
+            return
+        if path == "/site-config":
+            self._handle_save_site_config(payload)
+            return
         routes = {
             "/query": self._handle_query,
             "/chat": self._handle_chat,
             "/vision": self._handle_vision,
             "/feedback": self._handle_feedback,
+            "/ingest": self._handle_ingest_upload,
         }
         handler = routes.get(path)
         if not handler:
@@ -976,11 +1443,11 @@ def selftest():
 def chunk_eval():
     """Audit kualitas chunking tanpa memanggil Ollama (untuk laporan/evaluasi)."""
     chunks = []
-    kb_folder = os.path.join(BASE_DIR, "knowledge-base")
-    if os.path.isdir(kb_folder):
-        for fname in sorted(os.listdir(kb_folder)):
+    folder = kb_folder()
+    if os.path.isdir(folder):
+        for fname in sorted(os.listdir(folder)):
             if fname.endswith(".md"):
-                with open(os.path.join(kb_folder, fname), encoding="utf-8") as f:
+                with open(os.path.join(folder, fname), encoding="utf-8") as f:
                     chunks += _split_md(f.read(), fname)
     if not chunks:
         print("[chunk-eval] tidak ada dokumen .md di knowledge-base/")
@@ -1009,7 +1476,7 @@ def chunk_eval():
 def ingest_opensearch():
     url = OPENSEARCH_BASE_URL or "http://localhost:9200"
     vs = VectorStore(base_url=url)
-    kb = os.path.join(BASE_DIR, "knowledge-base") if os.path.isdir(os.path.join(BASE_DIR, "knowledge-base")) else BASE_DIR
+    kb = kb_folder()
     print(f"[rag] Memulai ingest dokumen dari '{kb}' ke OpenSearch '{OPENSEARCH_INDEX}' ({url}) ...")
     count = ingest_documents(kb, vs, OPENSEARCH_INDEX, OLLAMA_HOST)
     print(f"[rag] Ingest selesai: {count} dokumen ter-index ke '{OPENSEARCH_INDEX}'.")
