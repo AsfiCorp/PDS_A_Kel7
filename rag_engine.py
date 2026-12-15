@@ -437,6 +437,13 @@ def _split_jsonl(path, source):
     return out
 
 
+def _get(path, timeout=30):
+    """GET JSON dari Ollama (mis. /api/tags untuk daftar model terpasang)."""
+    req = urlreq.Request(OLLAMA_HOST.rstrip("/") + path, method="GET")
+    with urlreq.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
 def _post(path, payload, timeout=120):
     req = urlreq.Request(
         OLLAMA_HOST.rstrip("/") + path,

@@ -78,8 +78,36 @@ ON CONFLICT (id) DO UPDATE SET hashed_secret_key = '{bcrypt}',
                                fast_hashed_secret_key = '{fast_hash}',
                                display_secret_key = '{display}';
 """)
+
+# Langfuse memfilter project di UI berdasarkan membership user. Seed di atas
+# membuat org/project tanpa member -> project "DuoAI RAG" tidak muncul di UI
+# (dan user yang signup via UI akan membuat org/project baru yang kosong).
+# Daftarkan user pertama yang ada di DB sebagai OWNER org + project DuoAI.
+first_user = psql("SELECT id FROM users ORDER BY created_at LIMIT 1")
+if first_user:
+    psql(f"""
+    INSERT INTO organization_memberships (id, org_id, user_id, role, created_at, updated_at)
+    SELECT 'om-duoai-first', '{ORG}', '{first_user}', 'OWNER', now(), now()
+    WHERE NOT EXISTS (
+        SELECT 1 FROM organization_memberships
+        WHERE org_id = '{ORG}' AND user_id = '{first_user}'
+    );
+    INSERT INTO project_memberships (project_id, user_id, role, org_membership_id,
+                                     created_at, updated_at)
+    SELECT '{PROJECT}', '{first_user}', 'OWNER', om.id, now(), now()
+    FROM organization_memberships om
+    WHERE om.org_id = '{ORG}' AND om.user_id = '{first_user}'
+      AND NOT EXISTS (
+          SELECT 1 FROM project_memberships
+          WHERE project_id = '{PROJECT}' AND user_id = '{first_user}'
+      );
+    """)
+else:
+    print("Peringatan: belum ada user -> login/signup dulu di UI, lalu jalankan ulang seed")
+
 print("public_key =", PUBLIC_KEY)
 print("secret_key =", SECRET_KEY)
 print("project    =", psql(f"SELECT name FROM projects WHERE id='{PROJECT}'"))
 print("cloud_cfg  =", psql(f"SELECT cloud_config FROM organizations WHERE id='{ORG}'"))
 print("api_keys   =", psql("SELECT count(*) FROM api_keys"))
+print("members    =", psql(f"SELECT count(*) FROM project_memberships WHERE project_id='{PROJECT}'"))
